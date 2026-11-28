@@ -60,6 +60,7 @@ pub(super) async fn create(
     PeerAddr(peer_addr): PeerAddr,
     TracedJson(req): TracedJson<Ec2TokenAuthRequest>,
 ) -> Result<impl IntoResponse, KeystoneApiError> {
+    openstack_keystone_core::api::auth::reject_dpop_header(&headers)?;
     // CVE-2025-65073: this endpoint requires an already-authenticated caller
     // (a service validating an end-user's EC2-signed request on their
     // behalf), unlike the historical fully-unauthenticated behaviour.
@@ -140,7 +141,8 @@ async fn create_inner(
             state
                 .provider
                 .get_token_provider()
-                .encode_token(vsc.token()?)?,
+                .encode_bound_token(state, vsc.token()?, vsc.principal().domain_id(), None)
+                .await?,
         )],
         Json(api_token),
     )
@@ -382,8 +384,8 @@ mod tests {
             .expect_issue_token_context()
             .returning(move |_, _, _| Ok(vsc_clone.clone()));
         token_mock
-            .expect_encode_token()
-            .returning(|_| Ok("token".to_string()));
+            .expect_encode_bound_token()
+            .returning(|_, _, _, _| Ok("token".to_string()));
 
         let mut catalog_mock = crate::catalog::MockCatalogProvider::default();
         catalog_mock
@@ -511,6 +513,33 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
+    /// The endpoint issues no token a proof could bind: a `DPoP` header is
+    /// refused instead of ignored (ADR 0049 section 4).
+    #[tokio::test]
+    async fn test_create_rejects_dpop_header() {
+        let state = get_mocked_state(Provider::mocked_builder(), true, None).await;
+        let mut api = openapi_router()
+            .layer(TraceLayer::new_for_http())
+            .with_state(state);
+        let response = api
+            .as_service()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .method("POST")
+                    .extension(test_fixture_scoped())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("DPoP", "proof")
+                    .body(Body::from(
+                        serde_json::to_vec(&signed_body("s3cr3t", None)).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn test_create_missing_client_signature() {
         let mut body = signed_body("s3cr3t", None);
@@ -580,8 +609,8 @@ mod tests {
             .expect_issue_token_context()
             .returning(move |_, _, _| Ok(vsc_clone.clone()));
         token_mock
-            .expect_encode_token()
-            .returning(|_| Ok("token".to_string()));
+            .expect_encode_bound_token()
+            .returning(|_, _, _, _| Ok("token".to_string()));
 
         let mut catalog_mock = crate::catalog::MockCatalogProvider::default();
         catalog_mock
@@ -645,8 +674,8 @@ mod tests {
                 .expect_issue_token_context()
                 .returning(move |_, _, _| Ok(vsc_clone.clone()));
             token_mock
-                .expect_encode_token()
-                .returning(|_| Ok("token".to_string()));
+                .expect_encode_bound_token()
+                .returning(|_, _, _, _| Ok("token".to_string()));
 
             let mut catalog_mock = crate::catalog::MockCatalogProvider::default();
             catalog_mock

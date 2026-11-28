@@ -396,6 +396,10 @@ impl Config {
             .validate_assertion_replay()
             .map_err(Report::msg)
             .wrap_err("validating [oauth2] assertion replay configuration")?;
+        cfg.token
+            .validate_federation_groups()
+            .map_err(Report::msg)
+            .wrap_err("validating [token] configuration")?;
         cfg.auth
             .validate_totp_replay()
             .map_err(Report::msg)
