@@ -15,7 +15,7 @@
 //! Project user role: delete.
 
 use axum::{
-    extract::{Path, Request, State},
+    extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
 };
@@ -62,9 +62,23 @@ pub(super) async fn revoke(
     Auth(user_auth): Auth,
     Path((project_id, user_id, role_id)): Path<(String, String, String)>,
     State(state): State<ServiceState>,
-    request: Request,
 ) -> Result<impl IntoResponse, KeystoneApiError> {
-    let inherited = request.uri().path().contains("inherited_to_projects");
+    revoke_inner(
+        Auth(user_auth),
+        Path((project_id, user_id, role_id)),
+        State(state),
+        false,
+    )
+    .await
+}
+
+/// Shared implementation of the plain and `OS-INHERIT` variants.
+pub(in crate::api::v3::role_assignment) async fn revoke_inner(
+    Auth(user_auth): Auth,
+    Path((project_id, user_id, role_id)): Path<(String, String, String)>,
+    State(state): State<ServiceState>,
+    inherited: bool,
+) -> Result<impl IntoResponse, KeystoneApiError> {
     let exec = &ExecutionContext::from_auth(&state, &user_auth);
     // Use join instead of try_join to have more constant latency preventing
     // timing attacks.

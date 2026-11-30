@@ -61,6 +61,22 @@ pub(super) async fn grant(
     Path((project_id, group_id, role_id)): Path<(String, String, String)>,
     State(state): State<ServiceState>,
 ) -> Result<impl IntoResponse, KeystoneApiError> {
+    grant_inner(
+        Auth(user_auth),
+        Path((project_id, group_id, role_id)),
+        State(state),
+        false,
+    )
+    .await
+}
+
+/// Shared implementation of the plain and `OS-INHERIT` variants.
+pub(in crate::api::v3::role_assignment) async fn grant_inner(
+    Auth(user_auth): Auth,
+    Path((project_id, group_id, role_id)): Path<(String, String, String)>,
+    State(state): State<ServiceState>,
+    inherited: bool,
+) -> Result<impl IntoResponse, KeystoneApiError> {
     let exec = &ExecutionContext::from_auth(&state, &user_auth);
 
     // Use join instead of try_join to have more constant latency preventing
@@ -114,7 +130,7 @@ pub(super) async fn grant(
         .get_assignment_provider()
         .create_grant(
             exec,
-            AssignmentCreate::group_project(group.id, project.id, role.id, false),
+            AssignmentCreate::group_project(group.id, project.id, role.id, inherited),
         )
         .await?;
 

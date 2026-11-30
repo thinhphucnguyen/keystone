@@ -62,10 +62,29 @@ pub(super) async fn list(
     State(state): State<ServiceState>,
     OriginalUri(original_url): OriginalUri,
 ) -> Result<impl IntoResponse, KeystoneApiError> {
+    list_inner(
+        Auth(user_auth),
+        Path((domain_id, user_id)),
+        State(state),
+        OriginalUri(original_url),
+        false,
+    )
+    .await
+}
+
+/// Shared implementation of the plain and `OS-INHERIT` variants.
+pub(in crate::api::v3::role_assignment) async fn list_inner(
+    Auth(user_auth): Auth,
+    Path((domain_id, user_id)): Path<(String, String)>,
+    State(state): State<ServiceState>,
+    OriginalUri(original_url): OriginalUri,
+    inherited: bool,
+) -> Result<impl IntoResponse, KeystoneApiError> {
     let query_params = RoleAssignmentListParameters {
         user_id: Some(user_id.clone()),
         domain_id: Some(domain_id.clone()),
         effective: Some(false),
+        inherited: Some(inherited),
         include_names: Some(false),
         resolve_implied_roles: false,
         ..Default::default()

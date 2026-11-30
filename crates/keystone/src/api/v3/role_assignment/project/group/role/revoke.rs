@@ -61,6 +61,22 @@ pub(super) async fn revoke(
     Path((project_id, group_id, role_id)): Path<(String, String, String)>,
     State(state): State<ServiceState>,
 ) -> Result<impl IntoResponse, KeystoneApiError> {
+    revoke_inner(
+        Auth(user_auth),
+        Path((project_id, group_id, role_id)),
+        State(state),
+        false,
+    )
+    .await
+}
+
+/// Shared implementation of the plain and `OS-INHERIT` variants.
+pub(in crate::api::v3::role_assignment) async fn revoke_inner(
+    Auth(user_auth): Auth,
+    Path((project_id, group_id, role_id)): Path<(String, String, String)>,
+    State(state): State<ServiceState>,
+    inherited: bool,
+) -> Result<impl IntoResponse, KeystoneApiError> {
     let exec = &ExecutionContext::from_auth(&state, &user_auth);
     let (project, group, role) = tokio::join!(
         state
@@ -109,7 +125,7 @@ pub(super) async fn revoke(
         .role_id(role_id)
         .target_id(project_id)
         .r#type(AssignmentType::GroupProject)
-        .inherited(false)
+        .inherited(inherited)
         .build()?;
 
     // Revoking a grant that does not exist is a 404 (parity with Python).

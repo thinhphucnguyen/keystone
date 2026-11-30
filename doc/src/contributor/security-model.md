@@ -381,6 +381,29 @@ join it. Tokens of this authority are never stale.
 Where it lives: `crates/core/src/revoke/stream_health.rs`,
 `policy/revocation/common.rego`, `crates/revoke-driver-raft`.
 
+### I13 — `OS-INHERIT` grants share the policies of plain grants
+
+**What:** the `OS-INHERIT` `.../inherited_to_projects` handlers (`PUT`, `HEAD`,
+`DELETE`, domain `GET` list) call the same `*_inner` implementation as the
+plain grant handlers and enforce the **same** policy names
+(`identity/{domain,project}/{user,group}/role/{check,grant,revoke,list}`). The
+policy input carries no `inherited` flag, so a rule cannot tell the two
+apart. **Why:** python keystone has no dedicated `os-inherit` policies either
+(its `identity:*_grant` rules cover both), and an inherited grant needs no
+more privilege than the plain grant on the same target: whoever may assign a
+role on a domain or project may choose to make it inherited. Any policy that
+must treat inheritance differently (for example to restrict who can fan a role
+out to a whole subtree) must first add an `inherited` key to the policy input
+and to the Gate B3 handler tests; until then deployments cannot restrict
+inherited grants separately. **Where:**
+`crates/keystone/src/api/v3/role_assignment/os_inherit/` (thin wrappers),
+`crates/keystone/src/api/v3/role_assignment/{domain,project}/*/role/*.rs`
+(`*_inner(.., inherited: bool)`). Existence is still not disclosed before
+authorization (I10): the check handlers enforce policy with an id-only target
+for missing objects. The grant check matches the exact assignment row plus the
+`inherited` flag; it never expands inheritance (use the effective
+`/v3/role_assignments?effective` listing for that).
+
 ## 5. Delegated-auth specifics
 
 Trust, application-credential, and EC2 are authentication _methods_, each with

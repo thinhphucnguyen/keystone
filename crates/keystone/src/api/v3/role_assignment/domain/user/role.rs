@@ -16,10 +16,10 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::keystone::ServiceState;
 
-mod check;
-mod grant;
-mod list;
-mod revoke;
+pub(in crate::api::v3::role_assignment) mod check;
+pub(in crate::api::v3::role_assignment) mod grant;
+pub(in crate::api::v3::role_assignment) mod list;
+pub(in crate::api::v3::role_assignment) mod revoke;
 
 pub(crate) fn openapi_router() -> OpenApiRouter<ServiceState> {
     OpenApiRouter::new().routes(routes!(

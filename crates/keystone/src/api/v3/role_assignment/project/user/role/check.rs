@@ -12,7 +12,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Project user role: get.
+//! Project user role: check.
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -21,28 +21,30 @@ use axum::{
 use openstack_keystone_core::policy::policy_object;
 use tracing::info;
 
-use openstack_keystone_core_types::assignment::Assignment;
-use openstack_keystone_core_types::assignment::RoleAssignmentListParameters;
+use openstack_keystone_core_types::assignment::{AssignmentBuilder, AssignmentType};
 
 use crate::api::auth::Auth;
 use crate::api::error::KeystoneApiError;
+use crate::api::v3::role_assignment::policy_target;
 use crate::keystone::ServiceState;
 use openstack_keystone_core::auth::ExecutionContext;
 
 /// Check whether user has role assignment on project.
 ///
-/// Validates that a user has a role on a project.
+/// Validates that a user has a role on the project.
 #[utoipa::path(
     head,
     path = "/projects/{project_id}/users/{user_id}/roles/{role_id}",
     operation_id = "/project/user/role:check",
     params(
-      ("role_id" = String, Path, description = "The user ID."),
       ("project_id" = String, Path, description = "The project ID."),
-      ("user_id" = String, Path, description = "The user ID.")
+      ("user_id" = String, Path, description = "The user ID."),
+      ("role_id" = String, Path, description = "The role ID."),
     ),
     responses(
         (status = NO_CONTENT, description = "Grant is present."),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden"),
         (status = 404, description = "Grant not found", example = json!(KeystoneApiError::NotFound(String::from("id = 1"))))
     ),
     security(("x-auth" = [])),
@@ -59,67 +61,79 @@ pub(super) async fn check(
     Path((project_id, user_id, role_id)): Path<(String, String, String)>,
     State(state): State<ServiceState>,
 ) -> Result<impl IntoResponse, KeystoneApiError> {
-    let query_params = RoleAssignmentListParameters {
-        user_id: Some(user_id.clone()),
-        project_id: Some(project_id.clone()),
-        effective: Some(true),
-        include_names: Some(false),
-        resolve_implied_roles: false,
-        ..Default::default()
-    };
-    // Use join instead of try_join to have more constant latency preventing
-    // timing attacks.
+    check_inner(
+        Auth(user_auth),
+        Path((project_id, user_id, role_id)),
+        State(state),
+        false,
+    )
+    .await
+}
+
+/// Shared implementation of the plain and `OS-INHERIT` variants.
+pub(in crate::api::v3::role_assignment) async fn check_inner(
+    Auth(user_auth): Auth,
+    Path((project_id, user_id, role_id)): Path<(String, String, String)>,
+    State(state): State<ServiceState>,
+    inherited: bool,
+) -> Result<impl IntoResponse, KeystoneApiError> {
     let exec = &ExecutionContext::from_auth(&state, &user_auth);
-    let (user, role, project, assignments) = tokio::join!(
-        state
-            .provider
-            .get_identity_provider()
-            .get_user(exec, &user_id),
-        state.provider.get_role_provider().get_role(exec, &role_id),
+    let (project, user, role) = tokio::join!(
         state
             .provider
             .get_resource_provider()
             .get_project(exec, &project_id),
         state
             .provider
-            .get_assignment_provider()
-            .list_role_assignments(exec, &query_params)
+            .get_identity_provider()
+            .get_user(exec, &user_id),
+        state.provider.get_role_provider().get_role(exec, &role_id),
     );
-    let user = user?.ok_or_else(|| {
-        info!("User {} was not found", user_id);
-        KeystoneApiError::NotFound {
-            resource: "grant".into(),
-            identifier: "".into(),
-        }
-    })?;
-    let project = project?.ok_or_else(|| {
-        info!("Project {} was not found", project_id);
-        KeystoneApiError::NotFound {
-            resource: "grant".into(),
-            identifier: "".into(),
-        }
-    })?;
-    let role = role?.ok_or_else(|| {
-        info!("Role {} was not found", role_id);
-        KeystoneApiError::NotFound {
-            resource: "grant".into(),
-            identifier: "".into(),
-        }
-    })?;
+    let project = project?;
+    let user = user?;
+    let role = role?;
 
     state
         .policy_enforcer
-        .enforce_serialized(
-            "identity/project/user/role/check",
-            &user_auth,
-            &policy_object!({"user": user, "role": role, "project": project}),
-            None,
-        )
+        .enforce_serialized("identity/project/user/role/check", &user_auth, &policy_object!({"project": policy_target(&project, &project_id), "user": policy_target(&user, &user_id), "role": policy_target(&role, &role_id)}), None)
         .await?;
 
-    let grants: Vec<Assignment> = assignments?.into_iter().collect();
+    project.ok_or_else(|| {
+        info!("Project {} was not found", project_id);
+        KeystoneApiError::NotFound {
+            resource: "project".into(),
+            identifier: project_id.clone(),
+        }
+    })?;
+    user.ok_or_else(|| {
+        info!("User {} was not found", user_id);
+        KeystoneApiError::NotFound {
+            resource: "user".into(),
+            identifier: user_id.clone(),
+        }
+    })?;
+    role.ok_or_else(|| {
+        info!("Role {} was not found", role_id);
+        KeystoneApiError::NotFound {
+            resource: "role".into(),
+            identifier: role_id.clone(),
+        }
+    })?;
 
-    if grants.into_iter().any(|x| x.role_id == role_id) {
+    let grant = AssignmentBuilder::default()
+        .actor_id(user_id)
+        .role_id(role_id)
+        .target_id(project_id)
+        .r#type(AssignmentType::UserProject)
+        .inherited(inherited)
+        .build()?;
+
+    if state
+        .provider
+        .get_assignment_provider()
+        .check_grant(exec, &grant)
+        .await?
+    {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Err(KeystoneApiError::NotFound {
@@ -135,16 +149,18 @@ mod tests {
         body::Body,
         http::{Request, StatusCode},
     };
-    use tower::ServiceExt; // for `call`, `oneshot`, and `ready`
+    use tower::ServiceExt;
     use tower_http::trace::TraceLayer;
     use tracing_test::traced_test;
 
     use openstack_keystone_core_types::assignment::*;
-    use openstack_keystone_core_types::identity::*;
-    use openstack_keystone_core_types::resource::*;
+    use openstack_keystone_core_types::identity::UserResponseBuilder;
+    use openstack_keystone_core_types::resource::Project;
     use openstack_keystone_core_types::role::*;
 
-    use crate::api::tests::{get_mocked_state, test_fixture_scoped};
+    use crate::api::tests::{
+        get_capturing_state, get_mocked_state, policy_contract, test_fixture_scoped,
+    };
     use crate::api::v3::role_assignment::openapi_router;
     use crate::assignment::MockAssignmentProvider;
     use crate::identity::MockIdentityProvider;
@@ -152,84 +168,90 @@ mod tests {
     use crate::resource::MockResourceProvider;
     use crate::role::MockRoleProvider;
 
-    #[tokio::test]
-    #[traced_test]
-    async fn test_check_found_allowed() {
-        let mut identity_mock = MockIdentityProvider::default();
-        identity_mock
-            .expect_get_user()
+    fn actor_mock(found: bool) -> MockIdentityProvider {
+        let mut m = MockIdentityProvider::default();
+        m.expect_get_user()
             .withf(|_, id: &'_ str| id == "user_id")
-            .returning(|_, _| {
-                Ok(Some(
-                    UserResponseBuilder::default()
-                        .id("user_id")
-                        .domain_id("user_domain_id")
-                        .enabled(true)
-                        .name("name")
-                        .build()
-                        .unwrap(),
-                ))
+            .returning(move |_, _| {
+                if found {
+                    Ok(Some(
+                        UserResponseBuilder::default()
+                            .id("user_id")
+                            .domain_id("user_domain_id")
+                            .enabled(true)
+                            .name("name")
+                            .build()
+                            .unwrap(),
+                    ))
+                } else {
+                    Ok(None)
+                }
             });
-        let mut assignment_mock = MockAssignmentProvider::default();
-        assignment_mock
-            .expect_list_role_assignments()
-            .withf(|_, params: &RoleAssignmentListParameters| {
-                params.role_id.is_none()
-                    && params.user_id.as_ref().is_some_and(|x| x == "user_id")
-                    && params
-                        .project_id
-                        .as_ref()
-                        .is_some_and(|x| x == "project_id")
-                    && params.effective.is_some_and(|x| x)
-            })
-            .returning(|_, _| {
-                Ok(vec![Assignment {
-                    role_id: "role_id".into(),
-                    role_name: Some("rn".into()),
-                    actor_id: "user_id".into(),
-                    target_id: "project_id".into(),
-                    r#type: AssignmentType::UserProject,
-                    inherited: false,
-                    implied_via: None,
-                }])
-            });
+        m
+    }
 
-        let mut role_mock = MockRoleProvider::default();
-        role_mock
-            .expect_get_role()
+    fn scope_mock(found: bool) -> MockResourceProvider {
+        let mut m = MockResourceProvider::default();
+        m.expect_get_project()
+            .withf(|_, id: &'_ str| id == "project_id")
+            .returning(move |_, _| {
+                if found {
+                    Ok(Some(Project {
+                        id: "project_id".into(),
+                        domain_id: "project_domain_id".into(),
+                        ..Default::default()
+                    }))
+                } else {
+                    Ok(None)
+                }
+            });
+        m
+    }
+
+    fn role_mock(found: bool) -> MockRoleProvider {
+        let mut m = MockRoleProvider::default();
+        m.expect_get_role()
             .withf(|_, rid: &'_ str| rid == "role_id")
-            .returning(|_, _| {
-                Ok(Some(
+            .returning(move |_, _| {
+                Ok(found.then(|| {
                     RoleBuilder::default()
                         .id("role_id")
                         .name("new_role")
                         .build()
-                        .unwrap(),
-                ))
-            });
-        let mut resource_mock = MockResourceProvider::default();
-        resource_mock
-            .expect_get_project()
-            .withf(|_, pid: &'_ str| pid == "project_id")
-            .returning(|_, id: &'_ str| {
-                Ok(Some(Project {
-                    id: id.to_string(),
-                    domain_id: "project_domain_id".into(),
-                    ..Default::default()
+                        .unwrap()
                 }))
             });
-        let provider_builder = Provider::mocked_builder()
-            .mock_assignment(assignment_mock)
-            .mock_identity(identity_mock)
-            .mock_resource(resource_mock)
-            .mock_role(role_mock);
-        let vsc = test_fixture_scoped();
-        let state = get_mocked_state(provider_builder, true, None).await;
-        let mut api = openapi_router()
-            .layer(TraceLayer::new_for_http())
-            .with_state(state.clone());
+        m
+    }
 
-        let response = api
+    fn assignment_mock(present: bool) -> MockAssignmentProvider {
+        let mut m = MockAssignmentProvider::default();
+        m.expect_check_grant()
+            .withf(|_, g: &Assignment| {
+                g.actor_id == "user_id"
+                    && g.role_id == "role_id"
+                    && g.target_id == "project_id"
+                    && g.r#type == AssignmentType::UserProject
+            })
+            .returning(move |_, _| Ok(present));
+        m
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_check_found_allowed() {
+        let vsc = test_fixture_scoped();
+        let (state, policy) = get_capturing_state(
+            Provider::mocked_builder()
+                .mock_assignment(assignment_mock(true))
+                .mock_identity(actor_mock(true))
+                .mock_resource(scope_mock(true))
+                .mock_role(role_mock(true)),
+        )
+        .await;
+        let response = openapi_router()
+            .layer(TraceLayer::new_for_http())
+            .with_state(state)
             .as_service()
             .oneshot(
                 Request::builder()
@@ -243,86 +265,32 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let calls = policy.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].policy_name, "identity/project/user/role/check");
+        policy_contract::assert_object_keys(&calls[0].target, &["project", "user", "role"]);
+        policy_contract::assert_no_secrets(&calls[0].target);
+        policy_contract::assert_existing_presence(&calls[0].existing, false);
     }
 
     #[tokio::test]
     #[traced_test]
-    async fn test_check_found_allowed_no_grant() {
-        let mut identity_mock = MockIdentityProvider::default();
-        identity_mock
-            .expect_get_user()
-            .withf(|_, id: &'_ str| id == "user_id")
-            .returning(|_, _| {
-                Ok(Some(
-                    UserResponseBuilder::default()
-                        .id("user_id")
-                        .domain_id("user_domain_id")
-                        .enabled(true)
-                        .name("name")
-                        .build()
-                        .unwrap(),
-                ))
-            });
-        let mut assignment_mock = MockAssignmentProvider::default();
-        assignment_mock
-            .expect_list_role_assignments()
-            .withf(|_, params: &RoleAssignmentListParameters| {
-                params.role_id.is_none()
-                    && params.user_id.as_ref().is_some_and(|x| x == "user_id")
-                    && params
-                        .project_id
-                        .as_ref()
-                        .is_some_and(|x| x == "project_id")
-                    && params.effective.is_some_and(|x| x)
-            })
-            .returning(|_, _| {
-                Ok(vec![Assignment {
-                    role_id: "role_id2".into(),
-                    role_name: Some("rn".into()),
-                    actor_id: "user_id".into(),
-                    target_id: "project_id".into(),
-                    r#type: AssignmentType::UserProject,
-                    inherited: false,
-                    implied_via: None,
-                }])
-            });
-
-        let mut role_mock = MockRoleProvider::default();
-        role_mock
-            .expect_get_role()
-            .withf(|_, rid: &'_ str| rid == "role_id")
-            .returning(|_, _| {
-                Ok(Some(
-                    RoleBuilder::default()
-                        .id("role_id")
-                        .name("new_role")
-                        .build()
-                        .unwrap(),
-                ))
-            });
-        let mut resource_mock = MockResourceProvider::default();
-        resource_mock
-            .expect_get_project()
-            .withf(|_, pid: &'_ str| pid == "project_id")
-            .returning(|_, id: &'_ str| {
-                Ok(Some(Project {
-                    id: id.to_string(),
-                    domain_id: "project_domain_id".into(),
-                    ..Default::default()
-                }))
-            });
-        let provider_builder = Provider::mocked_builder()
-            .mock_assignment(assignment_mock)
-            .mock_identity(identity_mock)
-            .mock_resource(resource_mock)
-            .mock_role(role_mock);
+    async fn test_check_grant_missing() {
         let vsc = test_fixture_scoped();
-        let state = get_mocked_state(provider_builder, true, None).await;
-        let mut api = openapi_router()
+        let state = get_mocked_state(
+            Provider::mocked_builder()
+                .mock_assignment(assignment_mock(false))
+                .mock_identity(actor_mock(true))
+                .mock_resource(scope_mock(true))
+                .mock_role(role_mock(true)),
+            true,
+            None,
+        )
+        .await;
+        let response = openapi_router()
             .layer(TraceLayer::new_for_http())
-            .with_state(state.clone());
-
-        let response = api
+            .with_state(state)
             .as_service()
             .oneshot(
                 Request::builder()
@@ -340,82 +308,21 @@ mod tests {
 
     #[tokio::test]
     #[traced_test]
-    async fn test_check_found_not_allowed() {
-        let mut identity_mock = MockIdentityProvider::default();
-        identity_mock
-            .expect_get_user()
-            .withf(|_, id: &'_ str| id == "user_id")
-            .returning(|_, _| {
-                Ok(Some(
-                    UserResponseBuilder::default()
-                        .id("user_id")
-                        .domain_id("user_domain_id")
-                        .enabled(true)
-                        .name("name")
-                        .build()
-                        .unwrap(),
-                ))
-            });
-        let mut assignment_mock = MockAssignmentProvider::default();
-        assignment_mock
-            .expect_list_role_assignments()
-            .withf(|_, params: &RoleAssignmentListParameters| {
-                params.role_id.is_none()
-                    && params.user_id.as_ref().is_some_and(|x| x == "user_id")
-                    && params
-                        .project_id
-                        .as_ref()
-                        .is_some_and(|x| x == "project_id")
-                    && params.effective.is_some_and(|x| x)
-            })
-            .returning(|_, _| {
-                Ok(vec![Assignment {
-                    role_id: "role_id".into(),
-                    role_name: Some("rn".into()),
-                    actor_id: "user_id".into(),
-                    target_id: "project_id".into(),
-                    r#type: AssignmentType::UserProject,
-                    inherited: false,
-                    implied_via: None,
-                }])
-            });
-        let mut role_mock = MockRoleProvider::default();
-        role_mock
-            .expect_get_role()
-            .withf(|_, rid: &'_ str| rid == "role_id")
-            .returning(|_, _| {
-                Ok(Some(
-                    RoleBuilder::default()
-                        .id("role_id")
-                        .name("new_role")
-                        .build()
-                        .unwrap(),
-                ))
-            });
-
-        let mut resource_mock = MockResourceProvider::default();
-        resource_mock
-            .expect_get_project()
-            .withf(|_, pid: &'_ str| pid == "project_id")
-            .returning(|_, id: &'_ str| {
-                Ok(Some(Project {
-                    id: id.to_string(),
-                    domain_id: "project_domain_id".into(),
-                    ..Default::default()
-                }))
-            });
-        let provider_builder = Provider::mocked_builder()
-            .mock_assignment(assignment_mock)
-            .mock_identity(identity_mock)
-            .mock_resource(resource_mock)
-            .mock_role(role_mock);
+    async fn test_check_forbidden() {
         let vsc = test_fixture_scoped();
-        let state = get_mocked_state(provider_builder, false, None).await;
-        let mut api = openapi_router()
+        let state = get_mocked_state(
+            Provider::mocked_builder()
+                .mock_assignment(assignment_mock(true))
+                .mock_identity(actor_mock(true))
+                .mock_resource(scope_mock(true))
+                .mock_role(role_mock(true)),
+            false,
+            None,
+        )
+        .await;
+        let response = openapi_router()
             .layer(TraceLayer::new_for_http())
-            .with_state(state.clone());
-
-        let response = api
+            .with_state(state)
             .as_service()
             .oneshot(
                 Request::builder()
@@ -433,62 +340,21 @@ mod tests {
 
     #[tokio::test]
     #[traced_test]
-    async fn test_check_user_not_found_allowed() {
-        let mut identity_mock = MockIdentityProvider::default();
-        identity_mock
-            .expect_get_user()
-            .withf(|_, id: &'_ str| id == "user_id")
-            .returning(|_, _| Ok(None));
-        let mut assignment_mock = MockAssignmentProvider::default();
-        assignment_mock
-            .expect_list_role_assignments()
-            .withf(|_, params: &RoleAssignmentListParameters| {
-                params.role_id.is_none()
-                    && params.user_id.as_ref().is_some_and(|x| x == "user_id")
-                    && params
-                        .project_id
-                        .as_ref()
-                        .is_some_and(|x| x == "project_id")
-                    && params.effective.is_some_and(|x| x)
-            })
-            .returning(|_, _| Ok(vec![]));
-        let mut role_mock = MockRoleProvider::default();
-        role_mock
-            .expect_get_role()
-            .withf(|_, rid: &'_ str| rid == "role_id")
-            .returning(|_, _| {
-                Ok(Some(
-                    RoleBuilder::default()
-                        .id("role_id")
-                        .name("new_role")
-                        .build()
-                        .unwrap(),
-                ))
-            });
-
-        let mut resource_mock = MockResourceProvider::default();
-        resource_mock
-            .expect_get_project()
-            .withf(|_, pid: &'_ str| pid == "project_id")
-            .returning(|_, id: &'_ str| {
-                Ok(Some(Project {
-                    id: id.to_string(),
-                    domain_id: "project_domain_id".into(),
-                    ..Default::default()
-                }))
-            });
-        let provider_builder = Provider::mocked_builder()
-            .mock_assignment(assignment_mock)
-            .mock_identity(identity_mock)
-            .mock_resource(resource_mock)
-            .mock_role(role_mock);
+    async fn test_check_project_not_found() {
         let vsc = test_fixture_scoped();
-        let state = get_mocked_state(provider_builder, true, None).await;
-        let mut api = openapi_router()
+        let state = get_mocked_state(
+            Provider::mocked_builder()
+                .mock_assignment(assignment_mock(false))
+                .mock_identity(actor_mock(true))
+                .mock_resource(scope_mock(false))
+                .mock_role(role_mock(true)),
+            true,
+            None,
+        )
+        .await;
+        let response = openapi_router()
             .layer(TraceLayer::new_for_http())
-            .with_state(state.clone());
-
-        let response = api
+            .with_state(state)
             .as_service()
             .oneshot(
                 Request::builder()
@@ -506,66 +372,21 @@ mod tests {
 
     #[tokio::test]
     #[traced_test]
-    async fn test_check_project_not_found_allowed() {
-        let mut identity_mock = MockIdentityProvider::default();
-        identity_mock
-            .expect_get_user()
-            .withf(|_, id: &'_ str| id == "user_id")
-            .returning(|_, _| {
-                Ok(Some(
-                    UserResponseBuilder::default()
-                        .id("user_id")
-                        .domain_id("user_domain_id")
-                        .enabled(true)
-                        .name("name")
-                        .build()
-                        .unwrap(),
-                ))
-            });
-        let mut role_mock = MockRoleProvider::default();
-        role_mock
-            .expect_get_role()
-            .withf(|_, rid: &'_ str| rid == "role_id")
-            .returning(|_, _| {
-                Ok(Some(
-                    RoleBuilder::default()
-                        .id("role_id")
-                        .name("new_role")
-                        .build()
-                        .unwrap(),
-                ))
-            });
-        let mut assignment_mock = MockAssignmentProvider::default();
-        assignment_mock
-            .expect_list_role_assignments()
-            .withf(|_, params: &RoleAssignmentListParameters| {
-                params.role_id.is_none()
-                    && params.user_id.as_ref().is_some_and(|x| x == "user_id")
-                    && params
-                        .project_id
-                        .as_ref()
-                        .is_some_and(|x| x == "project_id")
-                    && params.effective.is_some_and(|x| x)
-            })
-            .returning(|_, _| Ok(vec![]));
-
-        let mut resource_mock = MockResourceProvider::default();
-        resource_mock
-            .expect_get_project()
-            .withf(|_, pid: &'_ str| pid == "project_id")
-            .returning(|_, _| Ok(None));
-        let provider_builder = Provider::mocked_builder()
-            .mock_assignment(assignment_mock)
-            .mock_identity(identity_mock)
-            .mock_resource(resource_mock)
-            .mock_role(role_mock);
+    async fn test_check_user_not_found() {
         let vsc = test_fixture_scoped();
-        let state = get_mocked_state(provider_builder, true, None).await;
-        let mut api = openapi_router()
+        let state = get_mocked_state(
+            Provider::mocked_builder()
+                .mock_assignment(assignment_mock(false))
+                .mock_identity(actor_mock(false))
+                .mock_resource(scope_mock(true))
+                .mock_role(role_mock(true)),
+            true,
+            None,
+        )
+        .await;
+        let response = openapi_router()
             .layer(TraceLayer::new_for_http())
-            .with_state(state.clone());
-
-        let response = api
+            .with_state(state)
             .as_service()
             .oneshot(
                 Request::builder()
@@ -583,64 +404,21 @@ mod tests {
 
     #[tokio::test]
     #[traced_test]
-    async fn test_check_role_not_found_allowed() {
-        let mut identity_mock = MockIdentityProvider::default();
-        identity_mock
-            .expect_get_user()
-            .withf(|_, id: &'_ str| id == "user_id")
-            .returning(|_, _| {
-                Ok(Some(
-                    UserResponseBuilder::default()
-                        .id("user_id")
-                        .domain_id("user_domain_id")
-                        .enabled(true)
-                        .name("name")
-                        .build()
-                        .unwrap(),
-                ))
-            });
-        let mut assignment_mock = MockAssignmentProvider::default();
-        assignment_mock
-            .expect_list_role_assignments()
-            .withf(|_, params: &RoleAssignmentListParameters| {
-                params.role_id.is_none()
-                    && params.user_id.as_ref().is_some_and(|x| x == "user_id")
-                    && params
-                        .project_id
-                        .as_ref()
-                        .is_some_and(|x| x == "project_id")
-                    && params.effective.is_some_and(|x| x)
-            })
-            .returning(|_, _| Ok(vec![]));
-        let mut role_mock = MockRoleProvider::default();
-        role_mock
-            .expect_get_role()
-            .withf(|_, rid: &'_ str| rid == "role_id")
-            .returning(|_, _| Ok(None));
-
-        let mut resource_mock = MockResourceProvider::default();
-        resource_mock
-            .expect_get_project()
-            .withf(|_, pid: &'_ str| pid == "project_id")
-            .returning(|_, id: &'_ str| {
-                Ok(Some(Project {
-                    id: id.to_string(),
-                    domain_id: "project_domain_id".into(),
-                    ..Default::default()
-                }))
-            });
-        let provider_builder = Provider::mocked_builder()
-            .mock_assignment(assignment_mock)
-            .mock_identity(identity_mock)
-            .mock_resource(resource_mock)
-            .mock_role(role_mock);
+    async fn test_check_role_not_found() {
         let vsc = test_fixture_scoped();
-        let state = get_mocked_state(provider_builder, true, None).await;
-        let mut api = openapi_router()
+        let state = get_mocked_state(
+            Provider::mocked_builder()
+                .mock_assignment(assignment_mock(false))
+                .mock_identity(actor_mock(true))
+                .mock_resource(scope_mock(true))
+                .mock_role(role_mock(false)),
+            true,
+            None,
+        )
+        .await;
+        let response = openapi_router()
             .layer(TraceLayer::new_for_http())
-            .with_state(state.clone());
-
-        let response = api
+            .with_state(state)
             .as_service()
             .oneshot(
                 Request::builder()
@@ -654,5 +432,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_check_unauthorized() {
+        let state = get_mocked_state(Provider::mocked_builder(), true, None).await;
+        let response = openapi_router()
+            .layer(TraceLayer::new_for_http())
+            .with_state(state)
+            .as_service()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/projects/project_id/users/user_id/roles/role_id")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 }

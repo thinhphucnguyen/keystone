@@ -13,5 +13,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod actor_scope;
+mod inherited;
 mod list;
 mod revoke;

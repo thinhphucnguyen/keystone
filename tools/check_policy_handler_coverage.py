@@ -76,8 +76,18 @@ CRUD_FILENAMES = {"create.rs", "show.rs", "update.rs", "delete.rs", "list.rs"}
 # Handlers that intentionally do not call enforce(): they run before any
 # Credentials exist to key a policy decision on. Keep this list explicit and
 # reviewed -- anything else missing enforce() is a bug, not an exception.
+#
+# The `OS-INHERIT` list wrappers are the other exception: they only set
+# `inherited = true` and delegate to the shared `list_inner` of the plain
+# domain handler, which enforces the (shared) `identity/domain/{user,group}/
+# role/list` policy. Their `test_forbidden` tests prove the wrappers are
+# gated (`os_inherit/testing.rs`).
 ALLOWLIST_NO_ENFORCE = {
     CRATES_ROOT / "keystone/src/api/v3/auth/token/create.rs",
+    CRATES_ROOT
+    / "keystone/src/api/v3/role_assignment/os_inherit/domain/group/role/list.rs",
+    CRATES_ROOT
+    / "keystone/src/api/v3/role_assignment/os_inherit/domain/user/role/list.rs",
 }
 
 ENFORCE_CALL_RE = re.compile(r"\.enforce(?:_serialized)?\(\s*\"([\w/]+)\"")

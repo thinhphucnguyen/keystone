@@ -631,6 +631,181 @@ impl RestEndpoint for RoleAssignmentListRequest {
     }
 }
 
+/// `OS-INHERIT` grants: roles inherited by all projects of a domain or of a
+/// project subtree (`.../inherited_to_projects`).
+pub mod inherited {
+    use super::*;
+
+    /// Where the inherited role is assigned.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Target {
+        Domain,
+        Project,
+    }
+
+    /// Who gets the inherited role.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Actor {
+        User,
+        Group,
+    }
+
+    #[derive(Clone, Debug)]
+    struct InheritedGrant {
+        method: http::Method,
+        target: Target,
+        target_id: String,
+        actor: Actor,
+        actor_id: String,
+        /// `None` lists the inherited roles instead of addressing one.
+        role_id: Option<String>,
+    }
+
+    impl RestEndpoint for InheritedGrant {
+        fn method(&self) -> http::Method {
+            self.method.clone()
+        }
+
+        fn endpoint(&self) -> Cow<'static, str> {
+            let target = match self.target {
+                Target::Domain => "domains",
+                Target::Project => "projects",
+            };
+            let actor = match self.actor {
+                Actor::User => "users",
+                Actor::Group => "groups",
+            };
+            match &self.role_id {
+                Some(role_id) => format!(
+                    "OS-INHERIT/{target}/{}/{actor}/{}/roles/{role_id}/inherited_to_projects",
+                    self.target_id, self.actor_id
+                ),
+                None => format!(
+                    "OS-INHERIT/{target}/{}/{actor}/{}/roles/inherited_to_projects",
+                    self.target_id, self.actor_id
+                ),
+            }
+            .into()
+        }
+
+        fn response_key(&self) -> Option<Cow<'static, str>> {
+            self.role_id.is_none().then(|| "roles".into())
+        }
+
+        fn service_type(&self) -> ServiceType {
+            ServiceType::Identity
+        }
+
+        fn api_version(&self) -> Option<ApiVersion> {
+            Some(ApiVersion::new(3, 0))
+        }
+    }
+
+    async fn call(
+        client: &Arc<AsyncOpenStack>,
+        method: http::Method,
+        target: Target,
+        target_id: &str,
+        actor: Actor,
+        actor_id: &str,
+        role_id: &str,
+    ) -> Result<()> {
+        openstack_sdk::api::ignore(InheritedGrant {
+            method,
+            target,
+            target_id: target_id.into(),
+            actor,
+            actor_id: actor_id.into(),
+            role_id: Some(role_id.into()),
+        })
+        .query_async(client.as_ref())
+        .await?;
+        Ok(())
+    }
+
+    /// Assign `role_id` as inherited to `actor_id` on the target.
+    pub async fn add_inherited_grant(
+        client: &Arc<AsyncOpenStack>,
+        target: Target,
+        target_id: &str,
+        actor: Actor,
+        actor_id: &str,
+        role_id: &str,
+    ) -> Result<()> {
+        call(
+            client,
+            http::Method::PUT,
+            target,
+            target_id,
+            actor,
+            actor_id,
+            role_id,
+        )
+        .await
+    }
+
+    /// Check an inherited grant, preserving HTTP errors.
+    pub async fn check_inherited_grant(
+        client: &Arc<AsyncOpenStack>,
+        target: Target,
+        target_id: &str,
+        actor: Actor,
+        actor_id: &str,
+        role_id: &str,
+    ) -> Result<()> {
+        call(
+            client,
+            http::Method::HEAD,
+            target,
+            target_id,
+            actor,
+            actor_id,
+            role_id,
+        )
+        .await
+    }
+
+    /// Revoke an inherited grant.
+    pub async fn revoke_inherited_grant(
+        client: &Arc<AsyncOpenStack>,
+        target: Target,
+        target_id: &str,
+        actor: Actor,
+        actor_id: &str,
+        role_id: &str,
+    ) -> Result<()> {
+        call(
+            client,
+            http::Method::DELETE,
+            target,
+            target_id,
+            actor,
+            actor_id,
+            role_id,
+        )
+        .await
+    }
+
+    /// List the inherited roles of `actor_id` on a domain.
+    pub async fn list_inherited_roles(
+        client: &Arc<AsyncOpenStack>,
+        target_id: &str,
+        actor: Actor,
+        actor_id: &str,
+    ) -> Result<Vec<openstack_keystone_api_types::v3::role_assignment::Role>> {
+        Ok(InheritedGrant {
+            method: http::Method::GET,
+            target: Target::Domain,
+            target_id: target_id.into(),
+            actor,
+            actor_id: actor_id.into(),
+            role_id: None,
+        }
+        .query_async(client.as_ref())
+        .await?)
+    }
+}
+
 /// List role assignments using the top-level collection endpoint.
 pub async fn list_role_assignments(
     client: &Arc<AsyncOpenStack>,

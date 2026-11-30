@@ -20,6 +20,7 @@ pub mod types;
 
 mod domain;
 mod list;
+mod os_inherit;
 mod project;
 mod system;
 
@@ -37,6 +38,7 @@ pub(crate) fn openapi_router() -> OpenApiRouter<ServiceState> {
     OpenApiRouter::new()
         .routes(routes!(list::list))
         .merge(domain::openapi_router())
+        .merge(os_inherit::openapi_router())
         .merge(project::openapi_router())
         .merge(system::openapi_router())
 }

@@ -1,0 +1,92 @@
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// SPDX-License-Identifier: Apache-2.0
+//! Inherited domain user role: check.
+use axum::{
+    extract::{Path, State},
+    response::IntoResponse,
+};
+
+use crate::api::auth::Auth;
+use crate::api::error::KeystoneApiError;
+use crate::keystone::ServiceState;
+
+/// Check whether a user has an inherited role on a domain.
+///
+/// The role is inherited by all projects of the domain (`OS-INHERIT`).
+#[utoipa::path(
+    head,
+    path = "/OS-INHERIT/domains/{domain_id}/users/{user_id}/roles/{role_id}/inherited_to_projects",
+    operation_id = "/os_inherit/domain/user/role:check",
+    params(
+      ("domain_id" = String, Path, description = "The domain ID."),
+      ("user_id" = String, Path, description = "The user ID."),
+      ("role_id" = String, Path, description = "The role ID."),
+    ),
+    responses(
+        (status = NO_CONTENT, description = "Grant is present."),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden"),
+        (status = 404, description = "Not found", example = json!(KeystoneApiError::NotFound(String::from("id = 1"))))
+    ),
+    security(("x-auth" = [])),
+    tag="role_assignments"
+)]
+#[tracing::instrument(
+    name = "api::v3::os_inherit_domain_user_role_check",
+    level = "debug",
+    skip(state, user_auth),
+    err(Debug)
+)]
+pub(super) async fn check(
+    Auth(user_auth): Auth,
+    Path((domain_id, user_id, role_id)): Path<(String, String, String)>,
+    State(state): State<ServiceState>,
+) -> Result<impl IntoResponse, KeystoneApiError> {
+    crate::api::v3::role_assignment::domain::user::role::check::check_inner(
+        Auth(user_auth),
+        Path((domain_id, user_id, role_id)),
+        State(state),
+        true,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use crate::api::v3::role_assignment::os_inherit::testing::Case;
+
+    const CASE: Case = Case::new("domain", "user", "check");
+
+    #[tokio::test]
+    async fn test_allowed() {
+        CASE.allowed(StatusCode::NO_CONTENT).await;
+    }
+
+    #[tokio::test]
+    async fn test_forbidden() {
+        CASE.forbidden().await;
+    }
+
+    #[tokio::test]
+    async fn test_unauthorized() {
+        CASE.unauthorized().await;
+    }
+
+    #[tokio::test]
+    async fn test_not_found() {
+        CASE.not_found().await;
+    }
+}
