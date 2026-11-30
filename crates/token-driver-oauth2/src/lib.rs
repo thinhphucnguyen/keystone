@@ -350,9 +350,13 @@ mod tests {
         key_mock
             .expect_jwks()
             .returning(move |_, _| Ok(jwks.clone()));
+        let revoked_set = revoked.clone();
         key_mock
             .expect_revoked_jtis()
-            .returning(move |_, _| Ok(revoked.lock().unwrap().clone()));
+            .returning(move |_, _| Ok(revoked_set.lock().unwrap().clone()));
+        key_mock
+            .expect_is_jti_revoked()
+            .returning(move |_, _, jti| Ok(revoked.lock().unwrap().contains(jti)));
         let mut identity_mock = MockIdentityProvider::default();
         identity_mock.expect_get_user_core().returning(|_, id| {
             Ok(Some(UserCore {

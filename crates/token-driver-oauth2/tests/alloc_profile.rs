@@ -76,6 +76,9 @@ async fn state() -> ServiceState {
     key_mock
         .expect_revoked_jtis()
         .returning(|_, _| Ok(std::collections::HashSet::new()));
+    key_mock
+        .expect_is_jti_revoked()
+        .returning(|_, _, _| Ok(false));
     let provider = Provider::mocked_builder().mock_oauth2_key(key_mock);
     get_mocked_state(Some(config), Some(provider)).await
 }

@@ -282,6 +282,49 @@ where
             return Ok(Auth(vsc));
         }
 
+        // ADR 0049 section 9: the `client_credentials` access token of the
+        // OAuth2 provider, as a bearer. It is not a Keystone token: it is
+        // verified and the client is re-resolved through the mapping engine.
+        if let Some(header) = parts.headers.get(axum::http::header::AUTHORIZATION)
+            && let Some(token) = bearer_or_dpop_token(header)
+            && crate::oauth2_client::access_bearer::looks_like_access_token(token)
+        {
+            // ADR 0031: its own `method`, so a failing client credential is
+            // not mistaken for a failing Keystone token.
+            let auth_start = std::time::Instant::now();
+            let access_result =
+                crate::oauth2_client::access_bearer::authenticate_access_bearer(&state, token)
+                    .await;
+            crate::auth_metrics::AUTH_METRICS.record_attempt(
+                "oauth2_access_token",
+                auth_start.elapsed().as_secs_f64(),
+                access_result.as_ref().err().map(|e| e.metric_reason()),
+            );
+            let (mut vsc, cnf) = access_result.map_err(|e| {
+                tracing::warn!("access token rejected: {e}");
+                match e {
+                    // A failing backend is not a verdict on the credential.
+                    crate::oauth2_client::access_bearer::AccessBearerError::Provider(_) => {
+                        KeystoneApiError::ServiceUnavailable(
+                            "the access token could not be verified".into(),
+                        )
+                    }
+                    _ => KeystoneApiError::UnauthorizedNoContext,
+                }
+            })?;
+            vsc.fully_resolved()?;
+            reject_if_ec2(&vsc)?;
+            enforce_dpop_binding(&state, parts, token, cnf.as_ref(), presented_as_dpop).await?;
+            if let Some(addr) = peer_addr {
+                vsc.set_peer_addr(addr.to_string());
+            }
+            enforce_access_rules(&vsc, parts)?;
+            crate::audit_context::record_initiator(crate::cadf_hook::build_initiator_from_vsc(
+                &vsc,
+            ));
+            return Ok(Auth(vsc));
+        }
+
         debug!("No supported information has been provided.");
         Err(KeystoneApiError::UnauthorizedNoContext)
     }

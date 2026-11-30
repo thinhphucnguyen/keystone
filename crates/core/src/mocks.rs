@@ -351,6 +351,13 @@ mod oauth2_key {
                 domain_id: &str,
             ) -> Result<HashSet<String>, Oauth2KeyProviderError>;
 
+            async fn is_jti_revoked(
+                &self,
+                state: &ServiceState,
+                domain_id: &str,
+                jti: &str,
+            ) -> Result<bool, Oauth2KeyProviderError>;
+
             async fn revoke_jti(
                 &self,
                 state: &ServiceState,

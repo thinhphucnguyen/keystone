@@ -17,6 +17,7 @@
 //! validation only in Phase 2 -- wiring into the mapping engine's
 //! `IdentitySource` for actual `/token` issuance is Phase 3/4.
 
+pub mod access_bearer;
 pub mod backend;
 pub mod bound_bearer;
 pub mod crypto;

@@ -1017,6 +1017,129 @@ async fn test_non_bearer_authorization_is_not_a_token() {
     assert!(result.is_err());
 }
 
+/// A bearer that claims to be an OAuth2 access token is verified by the
+/// access token path, never trusted and never handed to the token provider.
+#[tokio::test]
+async fn test_access_token_bearer_is_verified_not_trusted() {
+    use crate::token::MockTokenProvider;
+
+    let config = Config::default();
+    let config_manager = ConfigManager::not_watched(config);
+    let policy_enforcer = Arc::new(MockPolicy::default());
+    let db = sea_orm::DatabaseConnection::default();
+
+    let mut token_mock = MockTokenProvider::new();
+    token_mock.expect_authorize_request_token().never();
+
+    let provider = Provider::mocked_builder()
+        .mock_mapping(MockMappingProvider::new())
+        .mock_token(token_mock)
+        .build()
+        .unwrap();
+    let state = Arc::new(Service {
+        config_manager,
+        db: DbState::new(db),
+        policy_enforcer,
+        provider,
+        event_dispatcher: crate::events::EventDispatcher::production(),
+
+        audit_dispatcher: cadf::AuditDispatcher::noop(),
+
+        storage: None,
+        local_emergency_store: tokio::sync::RwLock::new(None),
+        dpop: Default::default(),
+        spiffe_health_check: tokio::sync::RwLock::new(None),
+        local_emergency_leaderless_tracker:
+            openstack_keystone_local_emergency_store::LeaderlessTracker::new(),
+        api_key_rate_limiter: std::sync::Arc::new(governor::RateLimiter::keyed(
+            governor::Quota::per_minute(std::num::NonZeroU32::new(60).unwrap()),
+        )),
+        oauth2_token_rate_limiter: std::sync::Arc::new(governor::RateLimiter::keyed(
+            governor::Quota::per_minute(std::num::NonZeroU32::new(60).unwrap()),
+        )),
+        auth_plugin_registry: tokio::sync::RwLock::new(Arc::new(
+            openstack_keystone_auth_plugin_core::EmptyAuthPluginRuntime,
+        )),
+        core_host_functions: tokio::sync::RwLock::new(None),
+        rate_limiters: crate::rate_limit::RateLimitState::default(),
+        auth_plugin_limiters: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+        shutdown: false,
+    });
+
+    let mut parts = make_parts();
+    parts.headers.insert(
+        axum::http::header::AUTHORIZATION,
+        // An access token of the OAuth2 provider: the payload claims
+        // `token_use: access` but nothing is signed or configured.
+        format!(
+            "Bearer e30.{}.c2ln",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                r#"{"token_use":"access","iss":"https://evil/v4/oauth2/d1"}"#
+            )
+        )
+        .parse()
+        .unwrap(),
+    );
+
+    // Without a configured issuer the token is refused, and it never reaches
+    // the Keystone token provider.
+    let result = Auth::from_request_parts(&mut parts, &state).await;
+    assert!(matches!(
+        result,
+        Err(KeystoneApiError::UnauthorizedNoContext)
+    ));
+}
+
+/// An access token whose key lookup fails on the backend is answered as
+/// unavailable, a token naming a domain without keys as unauthorized.
+#[tokio::test]
+async fn test_access_token_bearer_backend_failure_is_not_unauthorized() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    use crate::mocks::MockOauth2KeyProvider;
+    use crate::oauth2_key::Oauth2KeyProviderError;
+
+    let payload = URL_SAFE_NO_PAD
+        .encode(r#"{"token_use":"access","iss":"https://ks.example/v4/oauth2/domain-1"}"#);
+    let header = URL_SAFE_NO_PAD.encode(r#"{"typ":"JWT","alg":"ES256"}"#);
+    let token = format!("{header}.{payload}.sig");
+
+    for (failure, expect_unavailable) in [
+        (Oauth2KeyProviderError::Crypto("x".into()), true),
+        (Oauth2KeyProviderError::NotFound("domain-1".into()), false),
+    ] {
+        let mut config = Config::default();
+        config.default.public_endpoint = Some("https://ks.example".parse().unwrap());
+        let mut keys = MockOauth2KeyProvider::new();
+        keys.expect_jwks()
+            .once()
+            .return_once(move |_, _| Err(failure));
+        let state = crate::tests::get_mocked_state(
+            Some(config),
+            Some(Provider::mocked_builder().mock_oauth2_key(keys)),
+        )
+        .await;
+
+        let mut parts = make_parts();
+        parts.headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let Err(err) = Auth::from_request_parts(&mut parts, &state).await else {
+            panic!("must be refused");
+        };
+        assert_eq!(
+            matches!(err, KeystoneApiError::ServiceUnavailable(_)),
+            expect_unavailable,
+            "{err:?}"
+        );
+        if !expect_unavailable {
+            assert!(matches!(err, KeystoneApiError::UnauthorizedNoContext));
+        }
+    }
+}
+
 /// The raw TCP peer (`OriginalPeerAddr`) is a trusted reverse proxy;
 /// `peer_addr` on the `Auth`-built `ValidatedSecurityContext` must carry
 /// the XFF-resolved real client, never the proxy's own address.

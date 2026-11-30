@@ -208,6 +208,26 @@ Neither format is converted: they stay as separate drivers behind the
 the last token has expired. JWS keeps being the Python-parity format and nothing
 more.
 
+### 9. Access tokens of the OAuth2 provider as bearers
+
+The plain `client_credentials` access token (`aud: openstack-apis`, `token_use:
+access`) is accepted as `Authorization: Bearer` (or `DPoP`) on Keystone's own
+API. It is not a Keystone token and does not go through the token provider; the
+extractor recognises it by `token_use: access` and verifies it as ADR 0026
+section 5 does (issuer, per-domain keys, algorithm, `aud`, `exp`, revoked
+`jti`).
+
+The token is an anchor: Keystone ignores the roles it carries and re-runs the
+client through the mapping engine, as `/token` did. The request is refused when
+the client is disabled, no longer has the `client_credentials` grant or lives in
+another domain than the issuer, when the ruleset version differs from
+`keystone_ruleset_version`, or when `sub` is not the principal the mapping now
+yields. A sender-constrained token (`cnf`) needs a proof like any other.
+
+Not accepted: delegated tokens (service grant, on-behalf-of), which keep the
+SVID-bound path of ADR 0036 section 8.1, and the OIDC access token, whose
+audience is a `client_id`.
+
 ## Implementation plan
 
 1. **Config and detection.** Add `oauth2` to `TokenProviderDriver`, the
