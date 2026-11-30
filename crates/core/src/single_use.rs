@@ -26,6 +26,11 @@ use thiserror::Error;
 
 #[cfg(test)]
 pub(crate) mod conformance;
+pub mod local;
+pub mod replay;
+
+pub use local::LocalSingleUseStore;
+pub use replay::{ReplayCache, ReplayError};
 
 /// Longest accepted `id`, in bytes. A caller may apply a lower cap first.
 pub const MAX_ID_LEN: usize = 256;

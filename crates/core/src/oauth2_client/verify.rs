@@ -285,7 +285,7 @@ const EXTERNAL_REQUIRED_CLAIMS: &[&str] = &["exp", "iss", "aud", "sub"];
 const ASSERTION_REQUIRED_CLAIMS: &[&str] = &["exp", "iat", "iss", "aud", "sub", "jti"];
 const PROFILE_STRING_CLAIMS: &[&str] = &["iss", "sub", "jti"];
 pub(crate) const PROFILE_CLOCK_SKEW: Duration = Duration::from_secs(60);
-const EXTERNAL_MAX_AGE: Duration = Duration::from_secs(300);
+pub(crate) const EXTERNAL_MAX_AGE: Duration = Duration::from_secs(300);
 /// Algorithms an external profile allows unless the caller narrows or widens
 /// the list with [`SubjectTokenValidationProfile::with_allowed_algorithms`].
 const DEFAULT_EXTERNAL_ALGORITHMS: [Algorithm; 2] = [Algorithm::RS256, Algorithm::ES256];

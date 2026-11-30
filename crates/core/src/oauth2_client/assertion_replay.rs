@@ -12,82 +12,111 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 // Crypto inventory: none (bookkeeping of identifiers only).
-//! # Replay cache for external assertions (ADR 0026 §1, ADR 0036 §6.4)
+//! # Replay check for external assertions (ADR 0026 §1, ADR 0044)
 //!
 //! A JWT from an external IdP can be presented to the token endpoint more
-//! than once while it is valid. This cache remembers the `jti` of each
-//! accepted assertion, per `(domain, issuer)`, and refuses a second use.
+//! than once while it is valid. This adapter records the `jti` of each
+//! accepted assertion, per `(domain, issuer)`, in a [`SingleUseStore`] and
+//! refuses a second use.
 //!
 //! An entry is kept until the assertion can no longer pass verification: the
 //! profile accepts a token up to the clock skew after its `exp`, so the entry
-//! lives until `exp` plus that skew. The profile also caps the lifetime of
-//! an assertion, so the cache stays small.
+//! dies at `exp` plus that skew plus one second.
 //!
-//! Call it only with the `exp` of a token that
-//! [`verify_subject_token_jwt`](super::verify::verify_subject_token_jwt)
-//! accepted. The bounds, the no-eviction rule and the per-process limits are
-//! those of [`ReplayCache`].
-use super::replay::{ReplayCache, ReplayError};
-use super::verify::PROFILE_CLOCK_SKEW;
+//! The store is chosen by the caller. [`AssertionReplayCache::local`] builds
+//! the in-process store of ADR 0044 §2, which is **per node only**: with
+//! several Keystone processes an assertion can be used once on each of them.
+//! The Raft store of ADR 0044 §3 can be passed to
+//! [`AssertionReplayCache::new`] later without a signature change.
+//!
+//! Rules for the caller (the token endpoint, once wired):
+//!
+//! - Record only after the assertion was verified **and** the mapping ruleset
+//!   matched, never before (ADR 0044 §5). Recording earlier lets any holder of
+//!   a valid signature fill the store.
+//! - Reject an assertion whose `jti` is missing, empty or longer than
+//!   [`MAX_ID_LEN`](crate::single_use::MAX_ID_LEN) bytes with `invalid_grant`
+//!   before calling [`AssertionReplayCache::check_and_insert`]. It is never
+//!   accepted without a check and never truncated.
+//! - Map [`SingleUseError`] to the responses of ADR 0044 §6.
+use std::sync::Arc;
 
-/// Replay cache for the `jti` of external assertions.
+use super::verify::{EXTERNAL_MAX_AGE, PROFILE_CLOCK_SKEW};
+use crate::single_use::{
+    LocalSingleUseStore, ReplayCache, SingleUseError, SingleUseStore, assertion_scope,
+};
+
+/// Seconds the clock skew adds on each side of an assertion's validity.
+const SKEW_SECS: i64 = PROFILE_CLOCK_SKEW.as_secs() as i64;
+
+/// Longest `expires - now` an accepted assertion can produce.
+///
+/// The external profiles accept `iat` up to the skew in the future and
+/// `exp - iat` up to 300 seconds, so `exp <= now + skew + 300`
+/// and the entry dies at `exp + skew + 1`.
+pub const ASSERTION_MAX_LIFETIME_SECS: i64 = EXTERNAL_MAX_AGE.as_secs() as i64 + 2 * SKEW_SECS + 1;
+
+/// Replay check for the `jti` of external assertions.
+#[derive(Clone)]
 pub struct AssertionReplayCache {
-    cache: ReplayCache,
+    store: Arc<dyn SingleUseStore>,
 }
 
 impl AssertionReplayCache {
-    /// Create a cache. `max_per_issuer` bounds the live entries of one
-    /// `(domain, issuer)` so a single IdP cannot fill the cache; `max_total`
-    /// bounds all of them.
-    pub fn new(max_per_issuer: usize, max_total: usize) -> Self {
-        Self {
-            cache: ReplayCache::new(max_per_issuer, max_total),
-        }
+    /// Use `store` to record assertions.
+    pub fn new(store: Arc<dyn SingleUseStore>) -> Self {
+        Self { store }
     }
 
-    /// Record the `jti` of a verified assertion, refusing a replay.
+    /// Build the in-process store of ADR 0044 §2.
+    ///
+    /// The bounds come from `[oauth2]
+    /// assertion_replay_cache_max_entries_per_issuer`,
+    /// `assertion_replay_cache_max_entries_per_domain` and
+    /// `assertion_replay_cache_max_entries`. `max_per_issuer` bounds one
+    /// `(domain, issuer)` so a single IdP cannot fill the store,
+    /// `max_per_domain` keeps one domain from using up the total for the
+    /// others, and `max_total` bounds all entries.
+    pub fn local(max_per_issuer: usize, max_per_domain: usize, max_total: usize) -> Self {
+        Self::new(Arc::new(LocalSingleUseStore::new(
+            ReplayCache::new(max_per_issuer, max_total, Some(max_per_domain)),
+            ASSERTION_MAX_LIFETIME_SECS,
+        )))
+    }
+
+    /// Record the `jti` of a verified and authorized assertion, refusing a
+    /// replay.
     ///
     /// `exp` is the `exp` claim of the verified token and `now` the current
     /// unix time.
     ///
     /// # Errors
-    /// [`ReplayError::Replayed`] for a seen `(domain, issuer, jti)`, and the
-    /// quota errors when the bounds are reached; live entries are never
-    /// evicted.
-    pub fn check_and_insert(
+    /// [`SingleUseError::Replayed`] for a seen `(domain, issuer, jti)`,
+    /// [`SingleUseError::Capacity`] when a bound is reached (live entries are
+    /// never evicted), [`SingleUseError::InvalidLifetime`] for an `exp` the
+    /// profile could not have accepted or a `jti` over [`MAX_ID_LEN`](crate::single_use::MAX_ID_LEN) bytes,
+    /// and [`SingleUseError::Unavailable`] when the store fails.
+    pub async fn check_and_insert(
         &self,
         domain_id: &str,
         issuer: &str,
         jti: &str,
         exp: i64,
         now: i64,
-    ) -> Result<(), ReplayError> {
-        let skew = i64::try_from(PROFILE_CLOCK_SKEW.as_secs()).unwrap_or(i64::MAX / 4);
-        let expires = exp.saturating_add(skew).saturating_add(1);
-        self.cache
-            .check_and_insert(&scope(domain_id, issuer), jti, expires, now)
+    ) -> Result<(), SingleUseError> {
+        let expires = exp.saturating_add(SKEW_SECS).saturating_add(1);
+        self.store
+            .consume(&assertion_scope(domain_id, issuer), jti, expires, now)
+            .await
     }
 
     /// Drop expired entries; meant for a periodic background task.
-    pub fn purge_expired(&self, now: i64) {
-        self.cache.purge_expired(now);
+    ///
+    /// # Errors
+    /// [`SingleUseError::Unavailable`] when the store fails.
+    pub async fn cleanup(&self, now: i64) -> Result<(), SingleUseError> {
+        self.store.cleanup(now).await
     }
-
-    /// Number of entries currently held (live or not yet purged).
-    pub fn len(&self) -> usize {
-        self.cache.len()
-    }
-
-    /// Whether the cache holds no entry.
-    pub fn is_empty(&self) -> bool {
-        self.cache.is_empty()
-    }
-}
-
-/// The scope of an entry. The length prefix keeps `(domain, issuer)` pairs
-/// that concatenate to the same text apart.
-fn scope(domain_id: &str, issuer: &str) -> String {
-    format!("{}:{domain_id}{issuer}", domain_id.len())
 }
 
 #[cfg(test)]
@@ -96,87 +125,187 @@ mod tests {
 
     const NOW: i64 = 1_760_000_000;
     const ISSUER: &str = "https://token.actions.githubusercontent.com";
+    const OTHER_ISSUER: &str = "https://idp.example.com";
     const SKEW: i64 = 60;
 
-    #[test]
-    fn test_second_use_of_a_jti_is_refused() {
-        let cache = AssertionReplayCache::new(10, 100);
-        let exp = NOW + 300;
-        assert!(cache.check_and_insert("d1", ISSUER, "a", exp, NOW).is_ok());
-        assert_eq!(
-            cache.check_and_insert("d1", ISSUER, "a", exp, NOW + 1),
-            Err(ReplayError::Replayed)
-        );
-        assert!(cache.check_and_insert("d1", ISSUER, "b", exp, NOW).is_ok());
+    fn cache() -> AssertionReplayCache {
+        AssertionReplayCache::local(10, 100, 100)
     }
 
-    #[test]
-    fn test_same_jti_is_independent_per_domain_and_issuer() {
-        let cache = AssertionReplayCache::new(10, 100);
+    fn is_replayed(result: Result<(), SingleUseError>) -> bool {
+        matches!(result, Err(SingleUseError::Replayed))
+    }
+
+    fn is_capacity(result: Result<(), SingleUseError>) -> bool {
+        matches!(result, Err(SingleUseError::Capacity))
+    }
+
+    #[tokio::test]
+    async fn test_second_use_of_a_jti_is_refused() {
+        let cache = cache();
         let exp = NOW + 300;
-        cache.check_and_insert("d1", ISSUER, "a", exp, NOW).unwrap();
-        assert!(cache.check_and_insert("d2", ISSUER, "a", exp, NOW).is_ok());
+        cache
+            .check_and_insert("d1", ISSUER, "a", exp, NOW)
+            .await
+            .unwrap();
+        assert!(is_replayed(
+            cache
+                .check_and_insert("d1", ISSUER, "a", exp, NOW + 1)
+                .await
+        ));
         assert!(
             cache
-                .check_and_insert("d1", "https://idp.example.com", "a", exp, NOW)
+                .check_and_insert("d1", ISSUER, "b", exp, NOW)
+                .await
                 .is_ok()
         );
     }
 
-    #[test]
-    fn test_scope_is_injective() {
-        // Both pairs concatenate to "ab"; the scopes still differ.
-        assert_ne!(scope("a", "b"), scope("ab", ""));
-        let cache = AssertionReplayCache::new(10, 100);
+    #[tokio::test]
+    async fn test_same_jti_is_independent_per_domain_and_issuer() {
+        let cache = cache();
         let exp = NOW + 300;
-        cache.check_and_insert("a", "b", "x", exp, NOW).unwrap();
-        assert!(cache.check_and_insert("ab", "", "x", exp, NOW).is_ok());
+        cache
+            .check_and_insert("d1", ISSUER, "a", exp, NOW)
+            .await
+            .unwrap();
+        assert!(
+            cache
+                .check_and_insert("d2", ISSUER, "a", exp, NOW)
+                .await
+                .is_ok()
+        );
+        assert!(
+            cache
+                .check_and_insert("d1", OTHER_ISSUER, "a", exp, NOW)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scope_is_injective() {
+        // Both pairs concatenate to "ab"; the scopes still differ.
+        assert_ne!(assertion_scope("a", "b"), assertion_scope("ab", ""));
+        let cache = cache();
+        let exp = NOW + 300;
+        cache
+            .check_and_insert("a", "b", "x", exp, NOW)
+            .await
+            .unwrap();
+        assert!(
+            cache
+                .check_and_insert("ab", "", "x", exp, NOW)
+                .await
+                .is_ok()
+        );
     }
 
     /// The token still passes verification until `exp` plus the skew, so a
     /// replay up to then must be caught and not a second longer.
-    #[test]
-    fn test_entry_lives_until_exp_plus_skew() {
-        let cache = AssertionReplayCache::new(10, 100);
+    #[tokio::test]
+    async fn test_entry_lives_until_exp_plus_skew() {
+        let cache = cache();
         let exp = NOW + 300;
-        cache.check_and_insert("d1", ISSUER, "a", exp, NOW).unwrap();
-        assert_eq!(
-            cache.check_and_insert("d1", ISSUER, "a", exp, exp + SKEW),
-            Err(ReplayError::Replayed)
-        );
+        cache
+            .check_and_insert("d1", ISSUER, "a", exp, NOW)
+            .await
+            .unwrap();
+        assert!(is_replayed(
+            cache
+                .check_and_insert("d1", ISSUER, "a", exp, exp + SKEW)
+                .await
+        ));
         assert!(
             cache
                 .check_and_insert("d1", ISSUER, "a", exp + 2 * SKEW, exp + SKEW + 1)
+                .await
                 .is_ok()
         );
     }
 
-    #[test]
-    fn test_one_issuer_cannot_fill_the_cache() {
-        let cache = AssertionReplayCache::new(2, 100);
+    #[tokio::test]
+    async fn test_one_issuer_cannot_fill_the_cache() {
+        let cache = AssertionReplayCache::local(2, 100, 100);
         let exp = NOW + 300;
-        cache.check_and_insert("d1", ISSUER, "a", exp, NOW).unwrap();
-        cache.check_and_insert("d1", ISSUER, "b", exp, NOW).unwrap();
-        assert_eq!(
-            cache.check_and_insert("d1", ISSUER, "c", exp, NOW),
-            Err(ReplayError::ScopeQuotaExceeded)
-        );
+        cache
+            .check_and_insert("d1", ISSUER, "a", exp, NOW)
+            .await
+            .unwrap();
+        cache
+            .check_and_insert("d1", ISSUER, "b", exp, NOW)
+            .await
+            .unwrap();
+        assert!(is_capacity(
+            cache.check_and_insert("d1", ISSUER, "c", exp, NOW).await
+        ));
         assert!(
             cache
-                .check_and_insert("d1", "https://idp.example.com", "a", exp, NOW)
+                .check_and_insert("d1", OTHER_ISSUER, "a", exp, NOW)
+                .await
                 .is_ok()
         );
     }
 
-    #[test]
-    fn test_purge_expired() {
-        let cache = AssertionReplayCache::new(10, 100);
+    #[tokio::test]
+    async fn test_one_domain_cannot_fill_the_cache() {
+        let cache = AssertionReplayCache::local(10, 2, 100);
+        let exp = NOW + 300;
+        cache
+            .check_and_insert("d1", ISSUER, "a", exp, NOW)
+            .await
+            .unwrap();
+        cache
+            .check_and_insert("d1", OTHER_ISSUER, "a", exp, NOW)
+            .await
+            .unwrap();
+        assert!(is_capacity(
+            cache
+                .check_and_insert("d1", "https://third.example.com", "a", exp, NOW)
+                .await
+        ));
+        assert!(
+            cache
+                .check_and_insert("d2", ISSUER, "a", exp, NOW)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// The longest lifetime the profile accepts fits, one more second does
+    /// not.
+    #[tokio::test]
+    async fn test_lifetime_bound_matches_profile() {
+        let cache = cache();
+        let max_exp = NOW + SKEW + 300;
+        assert!(
+            cache
+                .check_and_insert("d1", ISSUER, "a", max_exp, NOW)
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            cache
+                .check_and_insert("d1", ISSUER, "b", max_exp + 1, NOW)
+                .await,
+            Err(SingleUseError::InvalidLifetime)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_cleanup() {
+        let store = Arc::new(LocalSingleUseStore::new(
+            ReplayCache::new(10, 100, Some(100)),
+            ASSERTION_MAX_LIFETIME_SECS,
+        ));
+        let cache = AssertionReplayCache::new(store.clone());
         cache
             .check_and_insert("d1", ISSUER, "a", NOW + 300, NOW)
+            .await
             .unwrap();
-        cache.purge_expired(NOW + 300 + SKEW);
-        assert_eq!(cache.len(), 1);
-        cache.purge_expired(NOW + 300 + SKEW + 1);
-        assert!(cache.is_empty());
+        cache.cleanup(NOW + 300 + SKEW).await.unwrap();
+        assert_eq!(store.len(), 1);
+        cache.cleanup(NOW + 300 + SKEW + 1).await.unwrap();
+        assert!(store.is_empty());
     }
 }

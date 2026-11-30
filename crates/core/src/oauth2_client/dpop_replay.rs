@@ -15,12 +15,18 @@
 //! # DPoP proof replay cache (RFC 9449 §11.1, ADR 0043 §2)
 //!
 //! Set of `(jkt, jti)` pairs, kept for as long as a proof can still pass the
-//! `iat` window. The bounds, the no-eviction rule and the per-process
-//! limits are those of [`ReplayCache`].
+//! `iat` window. The bounds, the no-eviction rule and the per-node limits
+//! are those of [`ReplayCache`] (ADR 0044 §1, §2).
+//!
+//! The cache is **per node only**. It serves DPoP proofs on resource
+//! requests, which stay local by default (ADR 0044 §4). DPoP proofs at
+//! `/token` are a separate use case with their own instance and options.
+//!
+//! Callers record a proof only after it was fully verified, never before.
 use thiserror::Error;
 
 use super::dpop::VerifiedDpopProof;
-use super::replay::{ReplayCache, ReplayError};
+use crate::single_use::{ReplayCache, ReplayError};
 
 /// Why a proof was refused by the cache.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -44,6 +50,8 @@ impl From<ReplayError> for DpopReplayError {
             ReplayError::CacheFull => Self::CacheFull,
             ReplayError::ScopeQuotaExceeded => Self::KeyQuotaExceeded,
             ReplayError::Replayed => Self::Replayed,
+            // The DPoP cache has no domain bound, so neither is produced.
+            ReplayError::DomainQuotaExceeded | ReplayError::MalformedScope => Self::CacheFull,
         }
     }
 }
@@ -65,7 +73,7 @@ impl DpopReplayCache {
     /// `max_total` bound the live entries.
     pub fn new(window_secs: u64, max_per_key: usize, max_total: usize) -> Self {
         Self {
-            cache: ReplayCache::new(max_per_key, max_total),
+            cache: ReplayCache::new(max_per_key, max_total, None),
             window_secs: i64::try_from(window_secs).unwrap_or(i64::MAX / 4),
         }
     }

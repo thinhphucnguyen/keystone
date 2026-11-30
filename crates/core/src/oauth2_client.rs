@@ -35,7 +35,6 @@ pub mod id_token;
 pub mod on_behalf_of;
 pub mod pkce;
 mod provider_api;
-pub mod replay;
 pub mod service;
 pub mod token;
 pub mod token_exchange;
