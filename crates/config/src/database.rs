@@ -19,6 +19,9 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use validator::Validate;
 
+/// Connections of the pool of the driver when `max_pool_size` is unset.
+const DEFAULT_POOL_SIZE: u32 = 10;
+
 /// Database configuration.
 #[derive(Debug, Deserialize, Clone, Validate)]
 pub struct DatabaseSection {
@@ -31,12 +34,46 @@ pub struct DatabaseSection {
     #[serde(default)]
     pub connection_debug: u8,
 
-    /// Maximum number of connections the pool keeps open (mirrors oslo_db's
-    /// `max_pool_size`). Unset uses the driver default of 10. Every in-flight
+    /// Size of the connection pool (mirrors oslo_db's `max_pool_size`).
+    /// Unset uses the driver default of 10 (oslo_db: 5). Every in-flight
     /// request holds a connection per query, so a small pool makes requests
     /// queue behind each other long before the database is busy.
+    ///
+    /// See [`Self::max_connections`] for how it combines with `max_overflow`.
+    /// The limit does not count the one extra connection each process keeps
+    /// for reading the table counters of the projection caches (none with
+    /// SQLite): budget `max_connections + 1` per replica against the
+    /// `max_connections` of the database, and one more while a reconnect
+    /// replaces it.
     #[serde(default)]
     pub max_pool_size: Option<u32>,
+
+    /// Connections the pool may open beyond `max_pool_size` (mirrors
+    /// oslo_db's `max_overflow`, default 50 there). The pool of the driver
+    /// has no overflow: the limit of connections it enforces is
+    /// `max_pool_size + max_overflow`. Unset adds nothing.
+    #[serde(default)]
+    pub max_overflow: Option<u32>,
+
+    /// Connections the pool keeps open when idle (mirrors oslo_db's
+    /// `min_pool_size`, default 1 there). Unset uses the driver default of
+    /// 0. Must not exceed the limit of connections.
+    #[serde(default)]
+    pub min_pool_size: Option<u32>,
+
+    /// Seconds a request waits for a connection of the pool before it fails
+    /// (mirrors oslo_db's `pool_timeout`). Unset uses the driver default of
+    /// 30 seconds (oslo_db: wait forever). At least 1.
+    #[serde(default)]
+    #[validate(range(min = 1))]
+    pub pool_timeout: Option<u64>,
+
+    /// Seconds after which a connection is closed and replaced instead of
+    /// being reused (mirrors oslo_db's `connection_recycle_time`, default
+    /// 3600 there). Unset uses the driver default of 30 minutes; `0` or a
+    /// negative value never recycles.
+    #[serde(default)]
+    pub connection_recycle_time: Option<i64>,
 
     /// TLS material for the DB connection: client cert/key for mTLS and the
     /// CA used to validate the DB server's certificate. Populated either by
@@ -255,6 +292,10 @@ impl Default for DatabaseSection {
             connection: SecretString::default(),
             connection_debug: 0,
             max_pool_size: None,
+            max_overflow: None,
+            min_pool_size: None,
+            pool_timeout: None,
+            connection_recycle_time: None,
             tls: TlsConfiguration::default(),
             spiffe_managed: false,
             table_watermark_interval_ms: default_table_watermark_interval_ms(),
@@ -282,6 +323,20 @@ impl Default for DatabaseSection {
 }
 
 impl DatabaseSection {
+    /// The limit of the connections of the pool: `max_pool_size +
+    /// max_overflow`. `None` when neither is set (the driver default holds).
+    /// An overflow without `max_pool_size` is added to the driver default.
+    pub fn max_connections(&self) -> Option<u32> {
+        if self.max_pool_size.is_none() && self.max_overflow.is_none() {
+            return None;
+        }
+        Some(
+            self.max_pool_size
+                .unwrap_or(DEFAULT_POOL_SIZE)
+                .saturating_add(self.max_overflow.unwrap_or(0)),
+        )
+    }
+
     /// The sum of the `projection_cache_weight_*` options.
     pub fn projection_cache_weight_total(&self) -> u64 {
         [
@@ -343,6 +398,15 @@ impl ConfigSection for DatabaseSection {
         self.tls
             .read_certs()
             .wrap_err("reading database TLS configuration")?;
+        if let Some(min) = self.min_pool_size {
+            let max = self.max_connections().unwrap_or(DEFAULT_POOL_SIZE);
+            if min > max {
+                return Err(eyre!(
+                    "[database] min_pool_size ({min}) must not exceed max_pool_size + \
+                     max_overflow ({max})"
+                ));
+            }
+        }
         if self.spiffe_managed
             && (self.tls.tls_cert_file.is_none()
                 || self.tls.tls_key_file.is_none()
@@ -572,9 +636,30 @@ mod projection_tests {
     }
 
     #[test]
+    fn max_connections_adds_the_overflow() {
+        let db = |size, overflow| DatabaseSection {
+            max_pool_size: size,
+            max_overflow: overflow,
+            ..DatabaseSection::default()
+        };
+        assert_eq!(db(None, None).max_connections(), None);
+        assert_eq!(db(Some(5), None).max_connections(), Some(5));
+        assert_eq!(db(Some(5), Some(50)).max_connections(), Some(55));
+        assert_eq!(db(None, Some(5)).max_connections(), Some(15));
+        assert_eq!(
+            db(Some(u32::MAX), Some(1)).max_connections(),
+            Some(u32::MAX)
+        );
+    }
+
+    #[test]
     fn caps_are_enforced() {
         let ok = DatabaseSection::default();
         for broken in [
+            DatabaseSection {
+                pool_timeout: Some(0),
+                ..ok.clone()
+            },
             DatabaseSection {
                 projection_max_staleness_ms: 300_001,
                 ..ok.clone()

@@ -260,6 +260,23 @@ pub fn observe_counter<const N: usize>(
         .build();
 }
 
+/// Like [`observe_counter`] for a total that is fractional (busy seconds).
+pub fn observe_counter_f64<const N: usize>(
+    meter: &Meter,
+    name: impl Into<Cow<'static, str>>,
+    help: impl Into<Cow<'static, str>>,
+    label_names: [&'static str; N],
+    read: impl Fn(EmitFloat<'_, N>) + Send + Sync + 'static,
+) {
+    let _ = meter
+        .f64_observable_counter(name)
+        .with_description(help)
+        .with_callback(move |observer| {
+            read(&|values, total| observer.observe(total, &attributes(&label_names, values)));
+        })
+        .build();
+}
+
 /// Register a gauge whose value is read when metrics are collected (a queue
 /// depth, a size kept elsewhere). See [`observe_counter`].
 pub fn observe_gauge<const N: usize>(
@@ -271,6 +288,27 @@ pub fn observe_gauge<const N: usize>(
 ) {
     let _ = meter
         .u64_observable_gauge(name)
+        .with_description(help)
+        .with_callback(move |observer| {
+            read(&|values, value| observer.observe(value, &attributes(&label_names, values)));
+        })
+        .build();
+}
+
+/// Receives the series of one fractional observation: label values and the
+/// value.
+pub type EmitFloat<'e, const N: usize> = &'e dyn Fn([Label<'_>; N], f64);
+
+/// Like [`observe_gauge`] for a fractional value (an age in seconds).
+pub fn observe_gauge_f64<const N: usize>(
+    meter: &Meter,
+    name: impl Into<Cow<'static, str>>,
+    help: impl Into<Cow<'static, str>>,
+    label_names: [&'static str; N],
+    read: impl Fn(EmitFloat<'_, N>) + Send + Sync + 'static,
+) {
+    let _ = meter
+        .f64_observable_gauge(name)
         .with_description(help)
         .with_callback(move |observer| {
             read(&|values, value| observer.observe(value, &attributes(&label_names, values)));

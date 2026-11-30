@@ -59,7 +59,7 @@ pub async fn run(
 
     let token = CancellationToken::new();
 
-    let conn = connect_database(&cfg).await?;
+    let (conn, poll_conn) = connect_database(&cfg).await?;
     debug_elapsed(startup_timer, "connect_database");
     let (k8s_http_client, nova_http_client) = init_http_clients(&cfg)?;
 
@@ -103,6 +103,7 @@ pub async fn run(
         )
         .await?,
     );
+    state.db.set_poll_connection(poll_conn);
     debug_elapsed(startup_timer, "ServiceState creation");
 
     wire_local_emergency_store(&state, &concrete_storage).await;
@@ -216,15 +217,15 @@ async fn check_fernet_repositories(cfg: &Config) -> Result<(), Report> {
 
 /// Open the Sea-ORM database connection, syncing the schema first when the
 /// target is an ephemeral in-memory SQLite database.
-async fn connect_database(cfg: &Config) -> Result<DatabaseConnection, Report> {
+async fn connect_database(
+    cfg: &Config,
+) -> Result<(DatabaseConnection, Option<DatabaseConnection>), Report> {
     let mut opt: ConnectOptions =
         ConnectOptions::new(cfg.database.get_connection().expose_secret())
             .sqlx_logging(cfg.database.sqlx_logging_enabled())
             .sqlx_logging_level(cfg.database.sqlx_logging_level())
             .to_owned();
-    if let Some(max) = cfg.database.max_pool_size {
-        opt.max_connections(max);
-    }
+    crate::db_reload::apply_pool_options(&mut opt, &cfg.database);
 
     debug!("Establishing the database connection...");
     let mut conn = Database::connect(opt.clone())
@@ -237,8 +238,12 @@ async fn connect_database(cfg: &Config) -> Result<DatabaseConnection, Report> {
             .await
             .wrap_err("failed to sync schema for in-memory database")?;
     }
+    let poll_conn =
+        openstack_keystone_core::db_state::connect_poll(&opt, crate::server::db_timing::install)
+            .await
+            .wrap_err("Database connection for the table counters failed")?;
     debug!("Database connection established.");
-    Ok(conn)
+    Ok((conn, poll_conn))
 }
 
 type K8sHttpClient = Arc<dyn openstack_keystone_core::k8s_auth::K8sHttpClient>;

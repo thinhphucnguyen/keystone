@@ -19,13 +19,61 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use sea_orm::ConnectOptions;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use secrecy::ExposeSecret;
 
-use crate::config::{Config, TlsConfiguration};
+use crate::config::{Config, DatabaseSection, TlsConfiguration};
+
+/// Idle time after which a pooled connection is pinged before it is handed
+/// out.
+const PING_IF_IDLE_FOR: Duration = Duration::from_secs(30);
+
+/// Check a pooled connection only when it has been idle for a while.
+///
+/// The default checks every connection with a round trip to the server on
+/// every checkout, which doubles the time a busy connection is held without
+/// showing up in the statement timings. A connection that was dropped
+/// meanwhile is still detected, by the ping of a connection that has been
+/// idle, and by the error of the statement.
+fn apply_pool_policy(opt: &mut ConnectOptions) {
+    opt.test_before_acquire_if_idle_for(PING_IF_IDLE_FOR);
+}
+
+/// Apply the pool options of `[database]`, named after (and meaning what)
+/// the options of oslo.db do where the driver has the same knob:
+///
+/// | oslo.db                   | here                                  |
+/// |---------------------------|---------------------------------------|
+/// | `max_pool_size`+`max_overflow` | `max_connections` (no overflow in the driver) |
+/// | `min_pool_size`           | `min_connections`                     |
+/// | `pool_timeout`            | `acquire_timeout`                     |
+/// | `connection_recycle_time` | `max_lifetime`                        |
+///
+/// An option that is not set leaves the default of the driver.
+pub fn apply_pool_options(opt: &mut ConnectOptions, db: &DatabaseSection) {
+    if let Some(max) = db.max_connections() {
+        opt.max_connections(max);
+    }
+    if let Some(min) = db.min_pool_size {
+        opt.min_connections(min);
+    }
+    if let Some(seconds) = db.pool_timeout {
+        opt.acquire_timeout(Duration::from_secs(seconds));
+    }
+    if let Some(seconds) = db.connection_recycle_time {
+        // Like SQLAlchemy, `-1` (or `0`) never recycles.
+        opt.max_lifetime(
+            u64::try_from(seconds)
+                .ok()
+                .filter(|s| *s > 0)
+                .map(Duration::from_secs),
+        );
+    }
+    apply_pool_policy(opt);
+}
 
 /// Snapshot of `mtime()` for whichever of the three `[database]` TLS file
 /// paths are currently configured, keyed by path. A path whose metadata

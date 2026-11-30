@@ -13,6 +13,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! # Keystone server listeners
 pub mod access_log;
+pub mod db_metrics;
 pub mod db_timing;
 pub mod error_log;
 pub mod http_metrics;
@@ -20,4 +21,5 @@ pub mod listener;
 pub mod proxy_headers;
 pub mod request_cache;
 pub mod request_span;
+pub mod runtime_metrics;
 pub mod startup;

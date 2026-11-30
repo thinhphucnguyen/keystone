@@ -29,6 +29,7 @@
 #   LOAD_CPUS        CPU list of the load generator [last quarter]
 #   LOADTEST_VU_HASH_PCT  share of logins, 0 keeps bcrypt out of the run [0]
 #   LOADTEST_PROFILE profile of the load generator [vu]
+#   LOADTEST_JEMALLOC path to an allocator to preload into the server [unset, glibc]
 #
 # The server is built with line tables (`LOADTEST_DEBUG_SYMBOLS=1`) so `perf
 # report` shows functions and lines. Extra environment variables such as
@@ -69,7 +70,7 @@ echo "cpu sets: keystone=$KEYSTONE_CPUS postgres=$POSTGRES_CPUS load=$LOAD_CPUS;
 # 3300 users hold thousands of sockets open on one host.
 ulimit -n 1048576 2>/dev/null || ulimit -n "$(ulimit -Hn)"
 
-LOADTEST_SETUP_ONLY=1 LOADTEST_DEBUG_SYMBOLS=1 KEYSTONE_VERBOSITY= KEYSTONE_DEBUG=false \
+LOADTEST_SETUP_ONLY=1 LOADTEST_DEBUG_SYMBOLS=1 KEYSTONE_VERBOSITY="${KNEE_VERBOSITY-}" KEYSTONE_DEBUG="${KNEE_DEBUG:-false}" \
 LOADTEST_KEYSTONE_CPUS="$KEYSTONE_CPUS" LOADTEST_PG_CPUS="$POSTGRES_CPUS" \
 OS_DATABASE__MAX_POOL_SIZE="${OS_DATABASE__MAX_POOL_SIZE:-60}" \
   tools/run-loadtest-local.sh

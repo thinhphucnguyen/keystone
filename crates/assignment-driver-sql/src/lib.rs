@@ -289,7 +289,11 @@ impl AssignmentBackend for SqlBackend {
         state: &ServiceState,
         grant: AssignmentCreate,
     ) -> Result<Assignment, AssignmentProviderError> {
-        Ok(assignment::create(&state.db.connection(), grant).await?)
+        let result = assignment::create(&state.db.connection(), grant).await;
+        // The listings are cached: drop them and move the read scope, so the
+        // reads that follow in this request see the new grant.
+        self.caches().lists.invalidate();
+        Ok(result?)
     }
 
     /// List role assignments.
@@ -442,13 +446,16 @@ impl AssignmentBackend for SqlBackend {
         state: &ServiceState,
         grant: &Assignment,
     ) -> Result<(), AssignmentProviderError> {
-        Ok(assignment::delete(&state.db.connection(), grant).await?)
+        let result = assignment::delete(&state.db.connection(), grant).await;
+        // See `create_grant`.
+        self.caches().lists.invalidate();
+        Ok(result?)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use sea_orm::{DatabaseBackend, DatabaseConnection, MockDatabase};
+    use sea_orm::{DatabaseBackend, DatabaseConnection, MockDatabase, MockExecResult};
     use std::sync::Arc;
 
     use cadf::AuditDispatcher;
@@ -476,6 +483,73 @@ mod tests {
             .await
             .unwrap(),
         )
+    }
+
+    /// Fill the listing cache with one entry, as a read of the request did.
+    async fn cache_a_listing(state: &Service, sot: &SqlBackend) {
+        let db = state.db.connection();
+        sot.caches()
+            .lists
+            .get_or_load::<(), _, _>(&state.db.watermarks(), &db, "k", Freshness::Any, || async {
+                Ok(Vec::new())
+            })
+            .await
+            .unwrap();
+        assert_eq!(sot.caches().lists.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_create_grant_drops_the_cached_listings() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![get_role_assignment_mock("role_id")]])
+            .into_connection();
+        let state = get_mock_state(db, Provider::mocked_builder().build().unwrap()).await;
+        let sot = SqlBackend::default();
+        cache_a_listing(&state, &sot).await;
+
+        sot.create_grant(
+            &state,
+            AssignmentCreate {
+                role_id: "role_id".into(),
+                role_name: None,
+                actor_id: "actor_id".into(),
+                target_id: "target_id".into(),
+                r#type: AssignmentType::UserProject,
+                inherited: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(sot.caches().lists.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_revoke_grant_drops_the_cached_listings_also_on_error() {
+        // The write fails (nothing to delete): the listings go anyway, a
+        // failed statement may still have changed rows.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 0,
+            }])
+            .into_connection();
+        let state = get_mock_state(db, Provider::mocked_builder().build().unwrap()).await;
+        let sot = SqlBackend::default();
+        cache_a_listing(&state, &sot).await;
+
+        let grant = Assignment {
+            role_id: "role_id".into(),
+            role_name: None,
+            actor_id: "actor_id".into(),
+            target_id: "target_id".into(),
+            r#type: AssignmentType::UserProject,
+            inherited: false,
+            implied_via: None,
+        };
+        assert!(sot.revoke_grant(&state, &grant).await.is_err());
+
+        assert!(sot.caches().lists.is_empty());
     }
 
     #[tokio::test]

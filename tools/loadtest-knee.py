@@ -37,13 +37,16 @@ import argparse
 import collections
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
 import time
+import urllib.request
 
 VALIDATE = "(admin validates)"
 HZ = os.sysconf("SC_CLK_TCK")
+BOOTSTRAP_DONE = re.compile(r"vu bootstrap: (\d+) of (\d+) virtual users in (\d+) domains")
 
 
 def parse_cpus(spec):
@@ -56,7 +59,9 @@ def parse_cpus(spec):
 
 class Controller:
     def __init__(self, port):
-        for _ in range(300):
+        # The bootstrap finished (see wait_for_bootstrap); the controller
+        # comes up immediately after it, so a short wait is a backstop.
+        for _ in range(60):
             try:
                 self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
                 break
@@ -188,6 +193,64 @@ def sampler(args, stop, out):
         prev_k, prev_kt, prev_l, prev_p, prev_c, prev_t = k, kt, lo, pg, cur, ts
 
 
+PROM = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+(\S+)')
+
+
+def scrape(url):
+    """Parse a Prometheus text exposition into {(name, labels): value}."""
+    try:
+        text = urllib.request.urlopen(url, timeout=5).read().decode()
+    except OSError:
+        return {}
+    out = {}
+    for line in text.splitlines():
+        if line.startswith("# TYPE ") and line.endswith(" counter"):
+            # The names of the counters, whatever the suffix: see `metrics_window`.
+            out[("#counter:" + line.split()[2], ())] = 1.0
+            continue
+        m = PROM.match(line)
+        if not m or line.startswith("#"):
+            continue
+        labels = tuple(sorted(re.findall(r'(\w+)="([^"]*)"', m.group(2) or "")))
+        try:
+            out[(m.group(1), labels)] = float(m.group(3))
+        except ValueError:
+            pass
+    return out
+
+
+def metrics_window(m0, m1, secs):
+    """Per-step summary of the `keystone_*` series: histograms as count/s,
+    mean and p95 of the window, counters as rate, gauges as end value."""
+    res = {}
+    names = {k[0] for k in m1 if k[0].startswith("keystone_")}
+    names |= {n[:-6] for n in names if n.endswith("_count")}
+    for name in sorted(names):
+        if name.endswith(("_bucket", "_sum", "_count")):
+            continue
+        series = {k for k in m1 if k[0] == name or k[0] == name + "_count"}
+        for _, lab in sorted(series):
+            lab_s = ",".join(f"{a}={b}" for a, b in lab)
+            key = name + ("{" + lab_s + "}" if lab_s else "")
+            if (name + "_count", lab) in m1:
+                cnt = m1[(name + "_count", lab)] - m0.get((name + "_count", lab), 0)
+                sm = m1.get((name + "_sum", lab), 0) - m0.get((name + "_sum", lab), 0)
+                buckets = sorted(
+                    (float(dict(k[1])["le"].replace("+Inf", "inf")), v - m0.get(k, 0))
+                    for k, v in m1.items()
+                    if k[0] == name + "_bucket" and tuple(x for x in k[1] if x[0] != "le") == lab)
+                p95v = next((le for le, v in buckets if cnt and v >= 0.95 * cnt), None)
+                if cnt:
+                    res[key] = {"rate": round(cnt / secs, 2), "mean": sm / cnt, "p95_le": p95v}
+            elif name.endswith("_total") or ("#counter:" + name, ()) in m1:
+                d = m1[(name, lab)] - m0.get((name, lab), 0)
+                if d:
+                    res[key] = {"rate": round(d / secs, 2)}
+            else:
+                res[key] = {"value": m1[(name, lab)]}
+    return res
+
+
 def hist_delta(before, after):
     d = collections.Counter()
     for k, v in after.items():
@@ -221,6 +284,49 @@ def window(m0, m1):
     return sum(allh.values()), fails, p95(allh), p95(val), {c: n for c, n in codes.items() if n}
 
 
+def wait_for_bootstrap(outdir, load_pid, port, timeout=3600.0):
+    """Wait for the load generator to finish its (VU) bootstrap.
+
+    The `vu` profile bootstraps one tenant per virtual user through the API
+    before the goose controller starts, and prints exactly one summary line
+    to its log when it is done. That line (with its created-user count) is
+    the completion signal; the controller port opening is only a
+    consequence of it. Profiles without a bootstrap have no such line: for
+    them the controller port is the completion signal. The deadline is a
+    backstop for a wedged bootstrap, not the mechanism.
+    """
+    log = os.path.join(outdir, "load.log")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        m = None
+        if os.path.exists(log):
+            with open(log, errors="replace") as f:
+                for raw in f:
+                    m = BOOTSTRAP_DONE.search(raw)
+                    if m:
+                        break
+        if m:
+            seeds, users, domains = (int(g) for g in m.groups())
+            print(f"bootstrap: {seeds} of {users} virtual users in {domains} domains", flush=True)
+            if seeds == 0:
+                raise SystemExit(f"bootstrap created no virtual users; see {log}")
+            if seeds < users:
+                print(f"warning: {users - seeds} virtual users failed to bootstrap; see {log}",
+                      flush=True)
+            return
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=2):
+                return
+        except OSError:
+            pass
+        try:
+            os.kill(load_pid, 0)
+        except OSError:
+            raise SystemExit(f"load generator (pid {load_pid}) died before finishing the bootstrap; see {log}")
+        time.sleep(2)
+    raise SystemExit(f"bootstrap not complete after {timeout / 60:.0f} min; see {log}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("outdir")
@@ -232,12 +338,15 @@ def main():
     ap.add_argument("--keystone-cpus", default="")
     ap.add_argument("--load-cpus", default="")
     ap.add_argument("--postgres-cpus", default="")
+    ap.add_argument("--metrics-url", default="http://127.0.0.1:8099/metrics")
     ap.add_argument("--port", type=int, default=5116)
     ap.add_argument("--perf-steps", type=int, nargs="*", default=[])
     ap.add_argument("--perf-seconds", type=int, default=20)
+    ap.add_argument("--bootstrap-timeout", type=float, default=3600.0)
     args = ap.parse_args()
     os.makedirs(args.outdir, exist_ok=True)
 
+    wait_for_bootstrap(args.outdir, args.load_pid, args.port, args.bootstrap_timeout)
     ctl = Controller(args.port)
     psql(args, "select pg_stat_statements_reset()")
     stop = threading.Event()
@@ -252,6 +361,7 @@ def main():
         ctl.cmd(f"users {users}")
         time.sleep(max(15, users / 50 + 5))
         t0, m0 = time.time(), ctl.metrics()
+        k0 = scrape(args.metrics_url)
         perf = None
         if users in args.perf_steps:
             time.sleep(max(0, args.hold - args.perf_seconds))
@@ -264,6 +374,9 @@ def main():
         else:
             time.sleep(args.hold)
         t1, m1 = time.time(), ctl.metrics()
+        k1 = scrape(args.metrics_url)
+        with open(f"{args.outdir}/metrics-{users}.json", "w") as f:
+            json.dump(metrics_window(k0, k1, t1 - t0), f, indent=1, sort_keys=True)
         n, fails, all95, val95, codes = window(m0, m1)
         mine = [json.loads(line) for line in open(f"{args.outdir}/samples.jsonl")]
         mine = [s for s in mine if t0 <= s["ts"] <= t1]

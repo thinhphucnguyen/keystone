@@ -119,6 +119,7 @@ pub mod policy;
 pub mod policy_metrics;
 pub mod policy_store;
 pub mod projection_cache;
+pub(crate) mod projection_cache_metrics;
 pub mod provider;
 pub mod rate_limit;
 pub mod rate_limit_metrics;
@@ -132,6 +133,7 @@ pub mod service_grant;
 pub mod single_use;
 pub mod spiffe_key;
 pub mod table_watermark;
+pub(crate) mod table_watermark_metrics;
 pub mod token;
 pub mod trust;
 

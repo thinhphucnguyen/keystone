@@ -110,12 +110,24 @@ impl ProjectCaches {
         }
     }
 
-    /// Forget the facts a project create or update can change: the domain
-    /// and the parents of a project never change, and a new project is not
-    /// cached before it exists, so those caches stay.
-    fn invalidate_refs(&self) {
-        self.project_ref.invalidate();
-        self.domain_ref.invalidate();
+    /// Forget the facts a project update can change, of that project only:
+    /// the domain and the parents of a project never change, and an update
+    /// writes one row. The row may be a domain (its short form is cached
+    /// under the same id).
+    fn invalidate_project_refs(&self, project_id: &str) {
+        self.project_ref.invalidate_key(project_id);
+        self.domain_ref.invalidate_key(project_id);
+    }
+
+    /// Forget everything cached about one deleted project.
+    ///
+    /// A project with children cannot be deleted (the `parent_id` foreign
+    /// key), so no other project's parents or domain change. The row may be
+    /// a domain, which is cached under the same id.
+    fn invalidate_project(&self, project_id: &str) {
+        self.domain_id.invalidate_key(project_id);
+        self.parent_ids.invalidate_key(project_id);
+        self.invalidate_project_refs(project_id);
     }
 
     /// Forget everything: this replica deleted a project or changed a domain
@@ -314,7 +326,7 @@ impl ResourceBackend for SqlBackend {
             .commit()
             .await
             .context("committing the project update transaction");
-        self.caches().invalidate_refs();
+        self.caches().invalidate_project_refs(project_id);
         committed?;
         Ok(updated)
     }
@@ -347,7 +359,7 @@ impl ResourceBackend for SqlBackend {
         id: &'a str,
     ) -> Result<(), ResourceProviderError> {
         let result = project::delete(&state.db.connection(), id).await;
-        self.caches().invalidate();
+        self.caches().invalidate_project(id);
         Ok(result?)
     }
 

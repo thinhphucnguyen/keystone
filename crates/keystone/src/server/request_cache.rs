@@ -25,11 +25,17 @@ use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::Response;
 use openstack_keystone_core::request_cache::RequestCache;
+use openstack_keystone_core::table_watermark::ReadScope;
 
 /// Axum middleware that runs the rest of the request inside a fresh,
-/// request-scoped [`RequestCache`].
+/// request-scoped [`RequestCache`] and [`ReadScope`].
+///
+/// The read scope makes the whole request linearizable as of its arrival
+/// with one counter sync: the authentication syncs, the reads of the
+/// operation (and of a subject token) reuse that snapshot until a write of
+/// the request moves the point.
 pub async fn with_request_cache(req: Request, next: Next) -> Response {
-    RequestCache::scope(next.run(req)).await
+    ReadScope::run(RequestCache::scope(next.run(req))).await
 }
 
 #[cfg(test)]

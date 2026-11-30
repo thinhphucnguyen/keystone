@@ -5297,6 +5297,7 @@ dependencies = [
  "chrono",
  "config",
  "crc32fast",
+ "criterion",
  "dashmap",
  "data-encoding",
  "derive_builder",

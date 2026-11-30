@@ -37,9 +37,11 @@
 //! A cache never grows past its share of `[database]
 //! projection_cache_max_memory_mib` (like `memcached -m`): every entry is
 //! charged its approximate size and, when a new entry does not fit, expired
-//! entries are dropped first, then arbitrary ones. The total is split among
-//! all projection caches by [`weight`]. Independently of the freshness of the
-//! reader an entry is never served older than `[database]
+//! entries are dropped first, then the least recently used of a small sample.
+//! The entries are split into shards with their own locks (a cache of at
+//! least a few MiB), and the budget is split with them. The total is split
+//! among all projection caches by [`weight`]. Independently of the freshness
+//! of the reader an entry is never served older than `[database]
 //! projection_cache_ttl_ms`, so a missed invalidation heals itself.
 //!
 //! The driver invalidates the cache itself on the writes it performs
@@ -60,6 +62,7 @@ use tokio::sync::Semaphore;
 
 use openstack_keystone_core_types::freshness::Freshness;
 
+use crate::projection_cache_metrics::{self as metrics, CacheStats, Eviction, Lookup, ShardGauge};
 use crate::table_watermark::{ReadScope, TableWatermarks};
 
 /// Accounting overhead per entry on top of the key and the value: the map
@@ -125,6 +128,27 @@ impl CacheKind {
         Self::Catalog,
     ];
 
+    /// The value of the `cache` label of the metrics of the cache.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::UserOptions => "user_options",
+            Self::PasswordExpiry => "password_expiry",
+            Self::ProjectDomain => "project_domain",
+            Self::UserDomain => "user_domain",
+            Self::ProjectParents => "project_parents",
+            Self::ProjectRef => "project_ref",
+            Self::DomainRef => "domain_ref",
+            Self::UserGroups => "user_groups",
+            Self::Assignments => "assignments",
+            Self::User => "user",
+            Self::LocalUser => "local_user",
+            Self::Revocation => "revocation",
+            Self::RoleNames => "role_names",
+            Self::RoleInference => "role_inference",
+            Self::Catalog => "catalog",
+        }
+    }
+
     /// The configured weight of the cache.
     pub fn weight(self, config: &Config) -> u64 {
         let db = &config.database;
@@ -158,6 +182,9 @@ pub struct CacheLimits {
     /// How long an entry is trusted for [`Freshness::Any`] when there is no
     /// watermark poller to say that it is outdated.
     pub any_ttl_without_poller: Duration,
+    /// Which cache this is, for its metrics; caches of one kind share their
+    /// series. `None` for a cache that is not exposed (tests, benchmarks).
+    pub kind: Option<CacheKind>,
 }
 
 impl CacheLimits {
@@ -189,6 +216,7 @@ impl CacheLimits {
             max_bytes: usize::try_from(share).unwrap_or(usize::MAX),
             ttl: Duration::from_millis(db.projection_cache_ttl_ms),
             any_ttl_without_poller: Duration::from_millis(db.projection_any_ttl_without_poller_ms),
+            kind: Some(kind),
         }
     }
 }
@@ -220,9 +248,46 @@ impl Default for CacheLimits {
 /// Shortest time between two scans for expired entries of a full cache.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Most shards the entries of one cache are split into. Each shard has its own
+/// lock, so readers and writers of different keys do not queue on each other.
+const MAX_MAP_SHARDS: usize = 16;
+
+/// Smallest memory budget of a map shard: a small cache has fewer shards, so
+/// the budget is not split into slices too small for a few hundred entries.
+/// The default budget gives even a weight-1 cache all [`MAX_MAP_SHARDS`].
+///
+/// An entry larger than one shard is never cached (counted as oversize), so
+/// this is also the smallest cacheable value of a small cache.
+const MIN_SHARD_BYTES: usize = 64 << 10;
+
+/// Number of independent maps of the loads in progress.
+const FLIGHT_SHARDS: usize = 16;
+
+/// A hit refreshes the use time of its entry only when the stored one is older
+/// than this. The store is a write to a cache line that every reader of the
+/// entry shares, and the eviction needs only a rough order.
+const TOUCH_GRANULARITY_MS: u64 = 100;
+
+/// Entries looked at to pick the one to evict.
+const EVICTION_SAMPLE: usize = 8;
+
+/// How far into the map a sample may start. Skipping to a position of a hash
+/// map walks every entry before it, and the eviction does that while it holds
+/// the write lock of the shard: the start is bounded so the walk costs the
+/// same in a shard of ten entries and a shard of a million.
+///
+/// The order of a hash map follows the hash of the keys (randomly seeded), so
+/// the first entries are no particular ones, and the entries change as the
+/// map is written. The entries beyond the window are never sampled while the
+/// window holds enough of them to evict, the time to live bounds their age.
+const EVICTION_WINDOW: usize = 64;
+
 /// Number of invalidation shards. A write to one key also drops the entries
-/// loaded concurrently for keys of the same shard, which is harmless.
-const SHARDS: usize = 64;
+/// of the other keys of its shard (their generation is stale), so each of
+/// them is loaded once more. With `n` keys that is about `n / SHARDS` loads
+/// per write: a shard count far below the key count turns every per-user
+/// write into a burst of reloads. A shard costs 8 bytes.
+const SHARDS: usize = 4096;
 
 struct Entry<V> {
     /// Counters of the tables before the load, `None` without a poller.
@@ -230,9 +295,14 @@ struct Entry<V> {
     /// Invalidation generation of the key's shard before the load.
     generation: u64,
     loaded_at: Instant,
+    /// Milliseconds since the cache was created of the last hit, for the
+    /// eviction. Updated under the read lock.
+    last_used: AtomicU64,
     /// Approximate bytes charged to the cache.
     size: usize,
-    value: V,
+    /// Shared, so a hit holds the lock only for a reference count and the
+    /// value is cloned after the lock is released.
+    value: Arc<V>,
 }
 
 struct Inner<V> {
@@ -240,19 +310,52 @@ struct Inner<V> {
     /// Sum of the `size` of the entries.
     bytes: usize,
     last_sweep: Instant,
+    /// The size as the metrics see it, see [`Self::publish`].
+    gauge: Arc<ShardGauge>,
 }
 
 impl<V> Inner<V> {
+    /// Make the size visible to the metrics. Called by the writers, which hold
+    /// the lock anyway; the readers never touch it.
+    fn publish(&self) {
+        self.gauge.entries.store(self.map.len(), Ordering::Relaxed);
+        self.gauge.bytes.store(self.bytes, Ordering::Relaxed);
+    }
+
     fn remove(&mut self, key: &str) {
         if let Some(entry) = self.map.remove(key) {
             self.bytes = self.bytes.saturating_sub(entry.size);
         }
     }
 
-    /// Drop the entries older than `ttl`.
-    fn sweep(&mut self, ttl: Duration) {
+    /// The least recently used of a few entries, a cheap approximation of the
+    /// least recently used entry of the whole shard. The sample starts at a
+    /// random position of the first [`EVICTION_WINDOW`] entries, so no entry
+    /// of the window is exempt or always on the chopping block because of
+    /// where it sits in the map, and the cost does not grow with the shard.
+    fn victim(&self) -> Option<String> {
+        let start = match self
+            .map
+            .len()
+            .saturating_sub(EVICTION_SAMPLE)
+            .min(EVICTION_WINDOW)
+        {
+            0 => 0,
+            span => rand::random_range(0..=span),
+        };
+        self.map
+            .iter()
+            .skip(start)
+            .take(EVICTION_SAMPLE)
+            .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+            .map(|(key, _)| key.clone())
+    }
+
+    /// Drop the entries older than `ttl`; returns how many.
+    fn sweep(&mut self, ttl: Duration) -> usize {
         self.last_sweep = Instant::now();
         let mut freed = 0usize;
+        let before = self.map.len();
         self.map.retain(|_, entry| {
             let keep = entry.loaded_at.elapsed() <= ttl;
             if !keep {
@@ -261,6 +364,7 @@ impl<V> Inner<V> {
             keep
         });
         self.bytes = self.bytes.saturating_sub(freed);
+        before - self.map.len()
     }
 }
 
@@ -271,9 +375,16 @@ pub struct ProjectionCache<V> {
     /// Heap bytes of a value, see [`entry_size`].
     weigh: fn(&V) -> usize,
     generations: Vec<AtomicU64>,
-    inner: RwLock<Inner<V>>,
-    /// The loads in progress by key, see [`Self::begin_flight`].
-    flights: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// The entries, split by key hash.
+    shards: Vec<RwLock<Inner<V>>>,
+    /// Approximate bytes one of the `shards` may take.
+    shard_bytes: usize,
+    started: Instant,
+    /// The loads in progress by key, split by key hash, see
+    /// [`Self::begin_flight`].
+    flights: Vec<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    kind: Option<CacheKind>,
+    stats: &'static CacheStats,
 }
 
 /// The load of a key in progress. Dropping it (also when the load is
@@ -319,17 +430,79 @@ impl<V: Clone> ProjectionCache<V> {
         limits: CacheLimits,
         weigh: fn(&V) -> usize,
     ) -> Self {
+        let count = (limits.max_bytes / MIN_SHARD_BYTES).clamp(1, MAX_MAP_SHARDS);
+        let shard_bytes = limits.max_bytes / count;
+        let gauges: Vec<Arc<ShardGauge>> = (0..count)
+            .map(|_| {
+                Arc::new(ShardGauge {
+                    entries: std::sync::atomic::AtomicUsize::new(0),
+                    bytes: std::sync::atomic::AtomicUsize::new(0),
+                    max_bytes: shard_bytes,
+                })
+            })
+            .collect();
+        let stats = metrics::stats(limits.kind);
+        stats.attach(&gauges);
         Self {
             tables,
             limits,
             weigh,
             generations: (0..SHARDS).map(|_| AtomicU64::new(0)).collect(),
-            inner: RwLock::new(Inner {
-                map: HashMap::new(),
-                bytes: 0,
-                last_sweep: Instant::now(),
-            }),
-            flights: Mutex::new(HashMap::new()),
+            shards: gauges
+                .into_iter()
+                .map(|gauge| {
+                    RwLock::new(Inner {
+                        map: HashMap::new(),
+                        bytes: 0,
+                        last_sweep: Instant::now(),
+                        gauge,
+                    })
+                })
+                .collect(),
+            shard_bytes,
+            started: Instant::now(),
+            flights: (0..FLIGHT_SHARDS)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
+            kind: limits.kind,
+            stats,
+        }
+    }
+
+    fn hash(key: &str) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The map that holds `key`.
+    fn map_shard(&self, key: &str) -> &RwLock<Inner<V>> {
+        self.map_at(Self::hash(key))
+    }
+
+    /// The map of the key with the `hash`. The hot paths hash a key once and
+    /// derive all their shards from it.
+    fn map_at(&self, hash: u64) -> &RwLock<Inner<V>> {
+        // The modulo keeps the index below the length.
+        let index = usize::try_from(hash % self.shards.len() as u64).unwrap_or(0);
+        &self.shards[index]
+    }
+
+    /// The loads in progress of the keys with the `hash`.
+    fn flight_at(&self, hash: u64) -> &Mutex<HashMap<String, Arc<Semaphore>>> {
+        let index = usize::try_from(hash % FLIGHT_SHARDS as u64).unwrap_or(0);
+        &self.flights[index]
+    }
+
+    fn ms_at(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.started).as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Record a hit at `now` for the eviction, see [`TOUCH_GRANULARITY_MS`].
+    fn touch(&self, entry: &Entry<V>, now: Instant) {
+        let at = self.ms_at(now);
+        if at.saturating_sub(entry.last_used.load(Ordering::Relaxed)) >= TOUCH_GRANULARITY_MS {
+            entry.last_used.store(at, Ordering::Relaxed);
         }
     }
 
@@ -339,8 +512,13 @@ impl<V: Clone> ProjectionCache<V> {
     /// After a write moves the counters every concurrent reader misses at
     /// once; without this each of them would run the same query. `Ok(None)`
     /// is a load nobody can wait for (the registry is unusable).
-    fn begin_flight(&self, key: &str) -> Result<Option<FlightGuard<'_>>, Arc<Semaphore>> {
-        let Ok(mut flights) = self.flights.lock() else {
+    fn begin_flight(
+        &self,
+        key: &str,
+        hash: u64,
+    ) -> Result<Option<FlightGuard<'_>>, Arc<Semaphore>> {
+        let shard = self.flight_at(hash);
+        let Ok(mut flights) = shard.lock() else {
             return Ok(None);
         };
         if let Some(running) = flights.get(key) {
@@ -349,7 +527,7 @@ impl<V: Clone> ProjectionCache<V> {
         let done = Arc::new(Semaphore::new(0));
         flights.insert(key.to_string(), done.clone());
         Ok(Some(FlightGuard {
-            flights: &self.flights,
+            flights: shard,
             key: key.to_string(),
             done,
         }))
@@ -374,25 +552,42 @@ impl<V: Clone> ProjectionCache<V> {
         key: &str,
         freshness: Freshness,
     ) -> Result<V, (Option<FlightGuard<'_>>, u64)> {
+        let hash = Self::hash(key);
         let mut waits = 0;
+        // Why the first look did not find the value. A value found later was
+        // loaded by somebody else meanwhile.
+        let mut first_miss: Option<Lookup> = None;
         loop {
-            let generation = self.shard(key).load(Ordering::Acquire);
-            if let Some(hit) = self.lookup(watermarks, synced, key, freshness, generation) {
-                return Ok(hit);
+            let generation = self.generation_at(hash).load(Ordering::Acquire);
+            match self.lookup(watermarks, synced, key, hash, freshness, generation) {
+                Ok(hit) => {
+                    self.stats
+                        .lookup(first_miss.map_or(Lookup::Hit, |_| Lookup::Coalesced));
+                    return Ok(hit);
+                }
+                Err(miss) => {
+                    first_miss.get_or_insert(miss);
+                }
             }
-            match self.begin_flight(key) {
+            let miss = first_miss.unwrap_or(Lookup::Absent);
+            match self.begin_flight(key, hash) {
                 Ok(flight) => {
-                    let generation = self.shard(key).load(Ordering::Acquire);
-                    if let Some(hit) = self.lookup(watermarks, synced, key, freshness, generation) {
+                    let generation = self.generation_at(hash).load(Ordering::Acquire);
+                    if let Ok(hit) =
+                        self.lookup(watermarks, synced, key, hash, freshness, generation)
+                    {
+                        self.stats.lookup(Lookup::Coalesced);
                         return Ok(hit);
                     }
+                    self.stats.lookup(miss);
                     return Err((flight, generation));
                 }
                 Err(running) => {
                     let _ = running.acquire().await;
                     waits += 1;
                     if waits >= MAX_FLIGHT_WAITS {
-                        let generation = self.shard(key).load(Ordering::Acquire);
+                        let generation = self.generation_at(hash).load(Ordering::Acquire);
+                        self.stats.lookup(miss);
                         return Err((None, generation));
                     }
                 }
@@ -400,11 +595,22 @@ impl<V: Clone> ProjectionCache<V> {
         }
     }
 
+    /// No load is in progress.
+    #[cfg(test)]
+    fn flights_idle(&self) -> bool {
+        self.flights
+            .iter()
+            .all(|f| f.lock().map(|f| f.is_empty()).unwrap_or(false))
+    }
+
     fn shard(&self, key: &str) -> &AtomicU64 {
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
+        self.generation_at(Self::hash(key))
+    }
+
+    /// The generation of the key with the `hash`.
+    fn generation_at(&self, hash: u64) -> &AtomicU64 {
         // The modulo keeps the value below SHARDS, so the index is in range.
-        let index = usize::try_from(hasher.finish() % SHARDS as u64).unwrap_or(0);
+        let index = usize::try_from(hash % SHARDS as u64).unwrap_or(0);
         &self.generations[index]
     }
 
@@ -419,9 +625,20 @@ impl<V: Clone> ProjectionCache<V> {
         for generation in &self.generations {
             generation.fetch_add(1, Ordering::AcqRel);
         }
-        if let Ok(mut inner) = self.inner.write() {
-            inner.map.clear();
-            inner.bytes = 0;
+        // The generations already make every entry miss. The maps are emptied
+        // one shard at a time and dropped outside the lock, so readers wait
+        // for a pointer swap, not for the destruction of the entries.
+        self.stats.invalidated();
+        for shard in &self.shards {
+            let old = shard.write().ok().map(|mut inner| {
+                inner.bytes = 0;
+                let old = std::mem::take(&mut inner.map);
+                inner.publish();
+                old
+            });
+            self.stats
+                .evicted(Eviction::Invalidate, old.as_ref().map_or(0, HashMap::len));
+            drop(old);
         }
     }
 
@@ -432,19 +649,30 @@ impl<V: Clone> ProjectionCache<V> {
     pub fn invalidate_key(&self, key: &str) {
         ReadScope::advance();
         self.shard(key).fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut inner) = self.inner.write() {
+        self.stats.invalidated();
+        if let Ok(mut inner) = self.map_shard(key).write() {
+            let before = inner.map.len();
             inner.remove(key);
+            self.stats
+                .evicted(Eviction::Invalidate, before - inner.map.len());
+            inner.publish();
         }
     }
 
     /// Number of entries, for tests and diagnostics.
     pub fn len(&self) -> usize {
-        self.inner.read().map(|i| i.map.len()).unwrap_or(0)
+        self.shards
+            .iter()
+            .map(|shard| shard.read().map(|i| i.map.len()).unwrap_or(0))
+            .sum()
     }
 
     /// Approximate bytes the entries take, for tests and diagnostics.
     pub fn bytes(&self) -> usize {
-        self.inner.read().map(|i| i.bytes).unwrap_or(0)
+        self.shards
+            .iter()
+            .map(|shard| shard.read().map(|i| i.bytes).unwrap_or(0))
+            .sum()
     }
 
     /// Whether the cache holds no entries.
@@ -457,32 +685,38 @@ impl<V: Clone> ProjectionCache<V> {
         watermarks: &TableWatermarks,
         synced: bool,
         key: &str,
+        hash: u64,
         freshness: Freshness,
         generation: u64,
-    ) -> Option<V> {
+    ) -> Result<V, Lookup> {
         let current = if freshness.is_linearizable() {
             // Only the counters of a sync made for this read prove that the
             // entry is current; without them the database is read.
             if !synced {
-                return None;
+                return Err(Lookup::Bypass);
             }
-            Some(watermarks.stamp(self.tables)?)
+            Some(watermarks.stamp(self.tables).ok_or(Lookup::Bypass)?)
         } else if watermarks.interval().is_zero() {
             None
         } else {
-            Some(watermarks.stamp_for(self.tables, freshness)?)
+            Some(
+                watermarks
+                    .stamp_for(self.tables, freshness)
+                    .ok_or(Lookup::Bypass)?,
+            )
         };
         // Lookups only read: concurrent requests share the lock.
-        let inner = self.inner.read().ok()?;
-        let entry = inner.map.get(key)?;
-        let age = entry.loaded_at.elapsed();
+        let inner = self.map_at(hash).read().map_err(|_| Lookup::Bypass)?;
+        let entry = inner.map.get(key).ok_or(Lookup::Absent)?;
+        let now = Instant::now();
+        let age = now.saturating_duration_since(entry.loaded_at);
         if age > self.limits.ttl {
             drop(inner);
             self.remove_expired(key);
-            return None;
+            return Err(Lookup::Expired);
         }
         if entry.generation != generation {
-            return None;
+            return Err(Lookup::Invalidated);
         }
         let valid = match current {
             Some(current) => entry.stamp == Some(current),
@@ -493,19 +727,27 @@ impl<V: Clone> ProjectionCache<V> {
                 age <= ttl
             }
         };
-        valid.then(|| entry.value.clone())
+        if !valid {
+            return Err(Lookup::Stale);
+        }
+        self.touch(entry, now);
+        let value = Arc::clone(&entry.value);
+        drop(inner);
+        Ok(V::clone(&value))
     }
 
     /// Drop the entry of `key` if it is still expired (it may have been
     /// replaced between releasing the read lock and taking the write lock).
     fn remove_expired(&self, key: &str) {
-        if let Ok(mut inner) = self.inner.write()
+        if let Ok(mut inner) = self.map_shard(key).write()
             && inner
                 .map
                 .get(key)
                 .is_some_and(|entry| entry.loaded_at.elapsed() > self.limits.ttl)
         {
             inner.remove(key);
+            inner.publish();
+            self.stats.evicted(Eviction::Ttl, 1);
         }
     }
 
@@ -514,14 +756,28 @@ impl<V: Clone> ProjectionCache<V> {
     /// (`projection_cache_ttl_ms`, capped by the provider's `cache_time`),
     /// and the invalidation of the driver's own writes, decide.
     fn lookup_immutable(&self, key: &str, generation: u64) -> Option<V> {
-        let inner = self.inner.read().ok()?;
-        let entry = inner.map.get(key)?;
-        if entry.loaded_at.elapsed() > self.limits.ttl {
+        let result = self.lookup_immutable_inner(key, generation);
+        self.stats
+            .lookup(result.as_ref().map_or_else(|miss| *miss, |_| Lookup::Hit));
+        result.ok()
+    }
+
+    fn lookup_immutable_inner(&self, key: &str, generation: u64) -> Result<V, Lookup> {
+        let inner = self.map_shard(key).read().map_err(|_| Lookup::Bypass)?;
+        let entry = inner.map.get(key).ok_or(Lookup::Absent)?;
+        let now = Instant::now();
+        if now.saturating_duration_since(entry.loaded_at) > self.limits.ttl {
             drop(inner);
             self.remove_expired(key);
-            return None;
+            return Err(Lookup::Expired);
         }
-        (entry.generation == generation).then(|| entry.value.clone())
+        if entry.generation != generation {
+            return Err(Lookup::Invalidated);
+        }
+        self.touch(entry, now);
+        let value = Arc::clone(&entry.value);
+        drop(inner);
+        Ok(V::clone(&value))
     }
 
     /// Like [`Self::get_or_load_some`] for a fact that never changes while the
@@ -552,7 +808,7 @@ impl<V: Clone> ProjectionCache<V> {
         if let Some(hit) = self.lookup_immutable(key, generation) {
             return Ok(Some(hit));
         }
-        let value = load().await?;
+        let value = self.timed(load()).await?;
         if let Some(value) = &value {
             self.store(key, None, generation, value);
         }
@@ -621,7 +877,7 @@ impl<V: Clone> ProjectionCache<V> {
         // The stamp is taken before the load: the value is at least as new
         // as the counters it is labelled with.
         let stamp = watermarks.stamp(self.tables);
-        let value = load().await?;
+        let value = self.timed(load()).await?;
         if Self::storable(watermarks, stamp, freshness) {
             self.store(key, stamp, generation, &value);
         }
@@ -666,7 +922,7 @@ impl<V: Clone> ProjectionCache<V> {
                 Err(claimed) => claimed,
             };
         let stamp = watermarks.stamp(self.tables);
-        let (value, keep) = load().await?;
+        let (value, keep) = self.timed(load()).await?;
         if keep && Self::storable(watermarks, stamp, freshness) {
             self.store(key, stamp, generation, &value);
         }
@@ -712,7 +968,7 @@ impl<V: Clone> ProjectionCache<V> {
                 Err(claimed) => claimed,
             };
         let stamp = watermarks.stamp(self.tables);
-        let value = load().await?;
+        let value = self.timed(load()).await?;
         if let Some(value) = &value
             && Self::storable(watermarks, stamp, freshness)
         {
@@ -766,10 +1022,15 @@ impl<V: Clone> ProjectionCache<V> {
             if !seen.insert(key.as_str()) {
                 continue;
             }
-            let generation = self.shard(key).load(Ordering::Acquire);
-            match self.lookup(watermarks, synced, key, freshness, generation) {
-                Some(hit) => values.push(hit),
-                None => {
+            let hash = Self::hash(key);
+            let generation = self.generation_at(hash).load(Ordering::Acquire);
+            match self.lookup(watermarks, synced, key, hash, freshness, generation) {
+                Ok(hit) => {
+                    self.stats.lookup(Lookup::Hit);
+                    values.push(hit);
+                }
+                Err(miss) => {
+                    self.stats.lookup(miss);
                     missing.insert(key.as_str(), generation);
                 }
             }
@@ -778,7 +1039,9 @@ impl<V: Clone> ProjectionCache<V> {
             return Ok(values);
         }
         let stamp = watermarks.stamp(self.tables);
-        let loaded = load(missing.keys().map(|k| (*k).to_string()).collect()).await?;
+        let loaded = self
+            .timed(load(missing.keys().map(|k| (*k).to_string()).collect()))
+            .await?;
         let storable = Self::storable(watermarks, stamp, freshness);
         for (key, value) in loaded {
             if storable && let Some(generation) = missing.get(key.as_str()) {
@@ -787,6 +1050,14 @@ impl<V: Clone> ProjectionCache<V> {
             values.push(value);
         }
         Ok(values)
+    }
+
+    /// Run a loader and record how long the miss took.
+    async fn timed<T>(&self, load: impl Future<Output = T>) -> T {
+        let started = Instant::now();
+        let loaded = load.await;
+        metrics::record_load(self.kind, started.elapsed().as_secs_f64());
+        loaded
     }
 
     /// Whether an entry loaded with `stamp` can ever be served. Without a
@@ -801,28 +1072,48 @@ impl<V: Clone> ProjectionCache<V> {
 
     fn store(&self, key: &str, stamp: Option<u64>, generation: u64, value: &V) {
         let size = entry_size::<V>(key, (self.weigh)(value));
-        if size > self.limits.max_bytes || self.limits.ttl.is_zero() {
+        if size > self.shard_bytes {
+            tracing::debug!(
+                size,
+                shard_bytes = self.shard_bytes,
+                "projection too large for a cache shard, not cached"
+            );
+            self.stats.oversize();
             return;
         }
-        let Ok(mut inner) = self.inner.write() else {
+        if self.limits.ttl.is_zero() {
+            return;
+        }
+        let hash = Self::hash(key);
+        // A load already made stale by a write is not worth a clone.
+        if self.generation_at(hash).load(Ordering::Acquire) != generation {
+            self.stats.discarded_load();
+            return;
+        }
+        // Cloned before the lock is taken.
+        let value = Arc::new(value.clone());
+        let Ok(mut inner) = self.map_at(hash).write() else {
             return;
         };
         // An invalidation since the load started: the value may predate it.
-        if self.shard(key).load(Ordering::Acquire) != generation {
+        if self.generation_at(hash).load(Ordering::Acquire) != generation {
+            self.stats.discarded_load();
             return;
         }
         inner.remove(key);
-        if inner.bytes + size > self.limits.max_bytes {
+        if inner.bytes + size > self.shard_bytes {
             // At most one scan per second (or TTL), however often the cache
             // is full.
             if inner.last_sweep.elapsed() >= self.limits.ttl.min(SWEEP_INTERVAL) {
-                inner.sweep(self.limits.ttl);
+                let expired = inner.sweep(self.limits.ttl);
+                self.stats.evicted(Eviction::Ttl, expired);
             }
-            while inner.bytes + size > self.limits.max_bytes {
-                let Some(victim) = inner.map.keys().next().cloned() else {
+            while inner.bytes + size > self.shard_bytes {
+                let Some(victim) = inner.victim() else {
                     break;
                 };
                 inner.remove(&victim);
+                self.stats.evicted(Eviction::Capacity, 1);
             }
         }
         inner.bytes += size;
@@ -832,10 +1123,12 @@ impl<V: Clone> ProjectionCache<V> {
                 stamp,
                 generation,
                 loaded_at: Instant::now(),
+                last_used: AtomicU64::new(self.ms_at(Instant::now())),
                 size,
-                value: value.clone(),
+                value,
             },
         );
+        inner.publish();
     }
 }
 
@@ -895,6 +1188,109 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// A cache with stats of its own, so parallel tests do not mix counts.
+    fn counted(entries: usize) -> (ProjectionCache<u32>, &'static CacheStats) {
+        let mut cache = cache(entries);
+        let stats = own_stats(&mut cache);
+        (cache, stats)
+    }
+
+    fn own_stats<V>(cache: &mut ProjectionCache<V>) -> &'static CacheStats {
+        let stats: &'static CacheStats = Box::leak(Box::new(CacheStats::new()));
+        let gauges: Vec<_> = cache
+            .shards
+            .iter()
+            .filter_map(|shard| shard.read().ok().map(|inner| inner.gauge.clone()))
+            .collect();
+        stats.attach(&gauges);
+        cache.stats = stats;
+        stats
+    }
+
+    fn count(stats: &CacheStats, result: Lookup) -> u64 {
+        stats.lookups_of(result)
+    }
+
+    #[tokio::test]
+    async fn metrics_tell_hits_misses_and_coalesced_loads() {
+        let (cache, stats) = counted(8);
+        let cache = Arc::new(cache);
+        let wm = Arc::new(watermarks(1000, 1));
+        let relaxed = Freshness::MaxStaleness(10 * SEC);
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let (cache, wm) = (cache.clone(), wm.clone());
+            tasks.push(tokio::spawn(async move {
+                cache
+                    .get_or_load_with::<(), _, _>(&wm, false, "k", relaxed, || async {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Ok(7u32)
+                    })
+                    .await
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        // One reader loaded; the other fifteen were served after its load.
+        assert_eq!(1, count(stats, Lookup::Absent));
+        assert_eq!(15, count(stats, Lookup::Coalesced));
+        assert_eq!(0, count(stats, Lookup::Hit));
+        let calls = AtomicUsize::new(0);
+        load(&cache, &wm, relaxed, &calls).await;
+        assert_eq!(1, count(stats, Lookup::Hit));
+        assert_eq!(0, calls.load(Ordering::SeqCst));
+        // The counters moved: the entry is stale.
+        wm.publish(HashMap::from([("t".to_string(), 2)]));
+        load(&cache, &wm, relaxed, &calls).await;
+        assert_eq!(1, count(stats, Lookup::Stale));
+        // A tolerance below the poll interval cannot be vouched for.
+        load(
+            &cache,
+            &wm,
+            Freshness::MaxStaleness(Duration::from_millis(1)),
+            &calls,
+        )
+        .await;
+        assert_eq!(1, count(stats, Lookup::Bypass));
+        // A write of this replica.
+        cache.invalidate_key("k");
+        load(&cache, &wm, relaxed, &calls).await;
+        assert_eq!(2, count(stats, Lookup::Absent));
+        assert_eq!(1, stats.invalidations_total());
+    }
+
+    #[test]
+    fn metrics_track_size_and_evictions() {
+        let (cache, stats) = counted(2);
+        let wm = watermarks(1000, 1);
+        let stamp = wm.stamp(TABLES);
+        for key in ["a", "b", "c", "d"] {
+            let generation = cache.shard(key).load(Ordering::Acquire);
+            cache.store(key, stamp, generation, &1u32);
+        }
+        assert_eq!(2, cache.len());
+        assert_eq!(2, stats.sizes_total().0);
+        assert_eq!(cache.bytes() as u64, stats.sizes_total().1);
+        assert_eq!(2, stats.evictions_of(Eviction::Capacity));
+        cache.invalidate();
+        assert_eq!(0, stats.sizes_total().0);
+        assert_eq!(2, stats.evictions_of(Eviction::Invalidate));
+        // A value larger than a shard is never stored.
+        let mut big = ProjectionCache::<Vec<u8>>::new(
+            TABLES,
+            CacheLimits {
+                max_bytes: 1024,
+                ..CacheLimits::default()
+            },
+            |v| v.len(),
+        );
+        let oversize = own_stats(&mut big);
+        big.store("k", None, 0, &vec![0u8; 4096]);
+        assert_eq!(1, oversize.oversize_total());
+        assert_eq!(0, big.len());
+    }
+
     #[tokio::test]
     async fn concurrent_misses_share_one_load() {
         let cache = Arc::new(cache(8));
@@ -919,7 +1315,7 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(cache.len(), 1);
-        assert!(cache.flights.lock().map(|f| f.is_empty()).unwrap_or(false));
+        assert!(cache.flights_idle());
     }
 
     #[tokio::test]
@@ -948,7 +1344,7 @@ mod tests {
         // Every reader got an answer; none of them waited for a result that
         // was never stored beyond one load.
         assert!(calls.load(Ordering::SeqCst) >= 2);
-        assert!(cache.flights.lock().map(|f| f.is_empty()).unwrap_or(false));
+        assert!(cache.flights_idle());
     }
 
     #[tokio::test]
@@ -1147,6 +1543,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalidating_a_key_leaves_the_loaded_keys_valid() {
+        const KEYS: usize = 2000;
+        let cache = cache(KEYS * 2);
+        let wm = watermarks(1000, 1);
+        let relaxed = Freshness::MaxStaleness(10 * SEC);
+        let keys: Vec<String> = (0..KEYS).map(|i| format!("user-{i}")).collect();
+        for key in &keys {
+            let _ = cache
+                .get_or_load_with::<(), _, _>(&wm, false, key, relaxed, || async { Ok(1u32) })
+                .await;
+        }
+        cache.invalidate_key(&keys[0]);
+        let mut reloaded = 0;
+        for key in &keys[1..] {
+            let value = cache
+                .get_or_load_with::<(), _, _>(&wm, false, key, relaxed, || async { Ok(2u32) })
+                .await;
+            reloaded += usize::from(value == Ok(2));
+        }
+        // Only the keys that share the shard of the first (4096 shards, so
+        // about one of the 2000) may reload.
+        assert!(reloaded <= 2, "{reloaded} keys reloaded after one write");
+    }
+
+    #[tokio::test]
     async fn full_cache_evicts_one_entry() {
         let cache = cache(2);
         let wm = watermarks(1000, 1);
@@ -1158,6 +1579,117 @@ mod tests {
                 .await;
         }
         assert_eq!(cache.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_large_full_cache_keeps_its_size() {
+        // The sample starts within a window of the shard, however large it is.
+        let cache = cache(EVICTION_WINDOW * 8);
+        let wm = watermarks(1000, 1);
+        for i in 0..EVICTION_WINDOW * 24 {
+            let key = format!("key-{i}");
+            let _ = cache
+                .get_or_load_with::<(), _, _>(&wm, false, &key, Freshness::Any, || async {
+                    Ok(1u32)
+                })
+                .await;
+        }
+        // The budget counts the bytes of the keys too, so a bit fewer fit.
+        let len = cache.len();
+        assert!(
+            len > EVICTION_WINDOW * 6 && len <= EVICTION_WINDOW * 8,
+            "{len} entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_prefers_the_entry_nobody_reads() {
+        let cache = cache(3);
+        let wm = watermarks(1000, 1);
+        let get = |key: &'static str| {
+            cache.get_or_load_with::<(), _, _>(&wm, false, key, Freshness::Any, || async {
+                Ok(1u32)
+            })
+        };
+        for key in ["a", "b", "c"] {
+            let _ = get(key).await;
+        }
+        tokio::time::sleep(Duration::from_millis(TOUCH_GRANULARITY_MS + 20)).await;
+        // Keep "a" and "c" hot, "b" is the least recently used.
+        let _ = get("a").await;
+        let _ = get("c").await;
+        let _ = get("d").await;
+        assert_eq!(cache.len(), 3);
+        assert!(
+            cache
+                .lookup(
+                    &wm,
+                    false,
+                    "a",
+                    ProjectionCache::<u32>::hash("a"),
+                    Freshness::Any,
+                    0
+                )
+                .is_ok()
+        );
+        assert!(
+            cache
+                .lookup(
+                    &wm,
+                    false,
+                    "c",
+                    ProjectionCache::<u32>::hash("c"),
+                    Freshness::Any,
+                    0
+                )
+                .is_ok()
+        );
+        assert!(
+            cache
+                .lookup(
+                    &wm,
+                    false,
+                    "b",
+                    ProjectionCache::<u32>::hash("b"),
+                    Freshness::Any,
+                    0
+                )
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_big_cache_is_sharded_and_invalidated_as_a_whole() {
+        let cache = ProjectionCache::<u32>::new(
+            TABLES,
+            CacheLimits {
+                max_bytes: 64 * MIN_SHARD_BYTES,
+                ..CacheLimits::default()
+            },
+            |_| 0,
+        );
+        assert_eq!(cache.shards.len(), MAX_MAP_SHARDS);
+        let wm = watermarks(1000, 1);
+        for n in 0..200 {
+            let key = format!("key{n}");
+            let _ = cache
+                .get_or_load_with::<(), _, _>(&wm, false, &key, Freshness::Any, || async {
+                    Ok(n as u32)
+                })
+                .await;
+        }
+        assert_eq!(cache.len(), 200);
+        assert!(
+            cache
+                .shards
+                .iter()
+                .filter(|s| s.read().is_ok_and(|i| !i.map.is_empty()))
+                .count()
+                > 1
+        );
+        cache.invalidate();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.bytes(), 0);
     }
 
     #[tokio::test]

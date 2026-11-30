@@ -219,6 +219,7 @@ pub async fn server_span(
         crate::server::db_timing::scope(next.run(req).instrument(span.clone())).await;
     span.record("db.time_us", db.micros());
     span.record("db.queries", db.queries());
+    crate::server::db_metrics::record_request(db.queries(), db.micros());
 
     let status = response.status();
     span.record("http.response.status_code", status.as_u16());

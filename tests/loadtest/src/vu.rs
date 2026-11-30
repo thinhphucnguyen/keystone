@@ -299,6 +299,8 @@ async fn seed_one(
         return None;
     }
 
+    // No password: the scratch user never logs in, only the admin touches its
+    // assignments, so a password (and its hash) would be wasted work.
     let scratch_user_id = create(
         client,
         host,
@@ -309,7 +311,6 @@ async fn seed_one(
             "name": unique(&format!("vu-scratch-user-{index}")),
             "domain_id": domain_id,
             "enabled": true,
-            "password": PASSWORD,
         }}),
     )
     .await?;

@@ -39,6 +39,24 @@ use tracing::warn;
 
 use crate::table_watermark::TableWatermarks;
 
+/// Open the connection the table counters are read through: a pool of one,
+/// so the read never waits for a connection behind the requests. `None` for
+/// an in-memory SQLite database (another connection would be another
+/// database).
+pub async fn connect_poll(
+    opt: &ConnectOptions,
+    setup: impl Fn(&mut DatabaseConnection),
+) -> Result<Option<DatabaseConnection>, DbErr> {
+    if opt.get_url().starts_with("sqlite") {
+        return Ok(None);
+    }
+    let mut poll_opt = opt.clone();
+    poll_opt.max_connections(1).min_connections(1);
+    let mut conn = Database::connect(poll_opt).await?;
+    setup(&mut conn);
+    Ok(Some(conn))
+}
+
 /// Shared, hot-reloadable database connection held by the Keystone service.
 pub struct DbState {
     current: ArcSwap<DatabaseConnection>,
@@ -61,6 +79,11 @@ impl DbState {
     /// are forgotten when the connection is replaced.
     pub fn watermarks(&self) -> Arc<TableWatermarks> {
         self.watermarks.clone()
+    }
+
+    /// Read the table counters through `conn` (see [`connect_poll`]).
+    pub fn set_poll_connection(&self, conn: Option<DatabaseConnection>) {
+        self.watermarks.set_poll_connection(conn);
     }
 
     /// Return a cheap clone of the currently active connection.
@@ -92,15 +115,20 @@ impl DbState {
     pub async fn reconnect_with(
         &self,
         opt: ConnectOptions,
-        setup: impl FnOnce(&mut DatabaseConnection),
+        setup: impl Fn(&mut DatabaseConnection),
     ) -> Result<(), DbErr> {
+        let poll_conn = connect_poll(&opt, &setup).await?;
         let mut new_conn = Database::connect(opt).await?;
         setup(&mut new_conn);
         new_conn.ping().await?;
 
         let old = self.current.swap(Arc::new(new_conn));
         // The new connection may point to another database: its counters are
-        // unrelated to the ones read so far.
+        // unrelated to the ones read so far. The poll connection follows the
+        // swap and the reset comes last, so a poll that started on the old
+        // connection (in the old epoch) is dropped, and one that starts later
+        // reads the new database.
+        self.watermarks.set_poll_connection(poll_conn);
         self.watermarks.reset();
         tokio::spawn(async move {
             if let Err(error) = old.close_by_ref().await {

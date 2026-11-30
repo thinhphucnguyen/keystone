@@ -51,13 +51,14 @@
 //! triggers on MySQL with binary logging enabled requires the `TRIGGER`
 //! privilege and, without `SUPER`, `log_bin_trust_function_creators=1`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use sea_orm::sea_query::{Alias, ColumnDef, Table};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement};
 use tracing::{debug, info, warn};
@@ -66,6 +67,7 @@ use openstack_keystone_core_types::freshness::Freshness;
 
 use crate::error::{DatabaseError, DbContextExt};
 use crate::keystone::ServiceState;
+use crate::table_watermark_metrics::{self, SyncResult, counters_read, sync_answered, sync_waited};
 
 /// Name of the table holding the counters.
 pub const VERSION_TABLE: &str = "table_version";
@@ -164,6 +166,15 @@ pub const COUNTER_SHARDS: usize = 8;
 /// Longest a counter read may take. A hung database must not stall the
 /// readers queued behind the poller (the caches fall back to the database).
 const POLL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Bounds of the pause after a failed counter read made for a request. A
+/// failing read (a missing table, a stalled database) is not repeated by the
+/// requests more often than this.
+const SYNC_BACK_OFF_MIN_MS: u64 = 1_000;
+const SYNC_BACK_OFF_MAX_MS: u64 = 5_000;
+/// The pause after a failed read doubles with every failure in a row up to
+/// this many times the base pause (`1 << 4` = 16, so 16 s to 80 s).
+const SYNC_BACK_OFF_DOUBLINGS: u32 = 4;
 
 /// Poll interval used while the poller is disabled to notice a
 /// configuration change.
@@ -597,6 +608,20 @@ impl ReadScope {
         READ_SCOPE.scope(scope, future).await
     }
 
+    /// Run `future` in the scope of the current request when there is one,
+    /// else in a new scope.
+    ///
+    /// The scope of a request is opened once, by the HTTP middleware, so the
+    /// authentication and the operation itself share one counter sync. A
+    /// caller outside a request (a background task, a test) gets its own.
+    pub async fn run_or_join<F: Future>(future: F) -> F::Output {
+        if READ_SCOPE.try_with(|_| ()).is_ok() {
+            future.await
+        } else {
+            Self::run(future).await
+        }
+    }
+
     /// Move the linearization point of the current scope to now.
     ///
     /// Call it after a write committed so the reads that follow see it. It
@@ -663,6 +688,12 @@ pub struct TableWatermarks {
     /// `snapshot`-style timestamp (`now_ms() + 1`) of the start of the last
     /// failed counter read; `0` when none failed.
     sync_failed_at: AtomicU64,
+    /// Failed reads in a row, for the back-off; a successful read resets it.
+    sync_failures: AtomicU32,
+    /// A connection of its own for the counter read, so the read does not
+    /// queue for a pooled connection behind the requests it serves. The
+    /// caller's connection is used when none is set.
+    poll_conn: ArcSwapOption<DatabaseConnection>,
 }
 
 impl Default for TableWatermarks {
@@ -686,7 +717,15 @@ impl TableWatermarks {
             sync_lock: tokio::sync::Mutex::new(()),
             sync_done: tokio::sync::Notify::new(),
             sync_failed_at: AtomicU64::new(0),
+            sync_failures: AtomicU32::new(0),
+            poll_conn: ArcSwapOption::empty(),
         }
+    }
+
+    /// Read the counters through `conn` instead of the connection the callers
+    /// pass (`None` goes back to it).
+    pub fn set_poll_connection(&self, conn: Option<DatabaseConnection>) {
+        self.poll_conn.store(conn.map(Arc::new));
     }
 
     /// Set the poll interval; zero disables the watermarks.
@@ -732,6 +771,11 @@ impl TableWatermarks {
         self.last_ok.store(0, Ordering::Release);
         self.snapshot_ms.store(0, Ordering::Release);
         self.versions.store(Arc::new(HashMap::new()));
+    }
+
+    /// The published counters by table, for the metrics.
+    pub(crate) fn versions(&self) -> Arc<HashMap<String, i64>> {
+        self.versions.load_full()
     }
 
     /// The configured poll interval; zero when the poller is disabled.
@@ -825,11 +869,16 @@ impl TableWatermarks {
             && scope.synced_for.load(Ordering::Acquire) == point + 1
             && self.is_healthy()
         {
+            sync_answered(SyncResult::Scope);
             return true;
         }
         if self.snapshot_ms.load(Ordering::Acquire) > arrival + 1 && self.is_healthy() {
+            sync_answered(SyncResult::Fresh);
             return true;
         }
+        let began = Instant::now();
+        // The caller waited for the read of another one.
+        let mut waited = false;
         loop {
             // Register for the wake-up before looking at the state, so a read
             // finishing in between is not missed.
@@ -837,6 +886,14 @@ impl TableWatermarks {
             tokio::pin!(notified);
             notified.as_mut().enable();
             if self.snapshot_ms.load(Ordering::Acquire) > arrival + 1 && self.is_healthy() {
+                sync_waited(
+                    if waited {
+                        SyncResult::Joined
+                    } else {
+                        SyncResult::Fresh
+                    },
+                    began.elapsed(),
+                );
                 return true;
             }
             // The leader of this request's scope marks it synced even when its
@@ -846,22 +903,33 @@ impl TableWatermarks {
                 && scope.synced_for.load(Ordering::Acquire) == point + 1
                 && self.is_healthy()
             {
+                sync_waited(
+                    if waited {
+                        SyncResult::Joined
+                    } else {
+                        SyncResult::Scope
+                    },
+                    began.elapsed(),
+                );
                 return true;
             }
             let failed_at = self.sync_failed_at.load(Ordering::Acquire);
             if failed_at > arrival + 1 {
                 // A read that started after this caller arrived failed.
+                sync_waited(SyncResult::Skipped, began.elapsed());
                 return false;
             }
             // The counters cannot be read (e.g. the `table_version` table is
             // not installed): do not send the failing query with every
-            // request, the poller retries once per interval.
+            // request, the next one probes after the back-off.
             if failed_at != 0 && now_ms() + 1 < failed_at.saturating_add(self.back_off_ms()) {
+                sync_waited(SyncResult::Skipped, began.elapsed());
                 return false;
             }
             let Ok(guard) = self.sync_lock.try_lock() else {
                 // Another caller reads the counters; share its result.
                 notified.await;
+                waited = true;
                 continue;
             };
             let _leader = SyncLeader {
@@ -877,18 +945,45 @@ impl TableWatermarks {
             let synced = result.is_ok() && self.epoch.load(Ordering::Acquire) == epoch;
             if result.is_err() {
                 self.sync_failed_at.fetch_max(started, Ordering::AcqRel);
+                self.sync_failures.fetch_add(1, Ordering::AcqRel);
+            } else {
+                self.sync_failures.store(0, Ordering::Release);
             }
             if synced && let Some((scope, point)) = &scope {
                 scope.synced_for.fetch_max(point + 1, Ordering::AcqRel);
             }
+            sync_waited(
+                if synced {
+                    SyncResult::Performed
+                } else {
+                    SyncResult::Failed
+                },
+                began.elapsed(),
+            );
             return synced;
         }
     }
 
     /// How long after a failed counter read the next request does not try
-    /// again: the poll interval, at least a second.
+    /// again. Only one read is ever in flight, so a short pause is enough to
+    /// keep a missing `table_version` table from being queried by every
+    /// request, and it keeps a single timeout from sending every request to
+    /// the database for long: the first caller after the pause probes again.
+    /// The pause doubles with every failure in a row (up to
+    /// [`SYNC_BACK_OFF_DOUBLINGS`] times), so a database that stays down, or a
+    /// table that stays missing with a long poll interval, costs a probe (and
+    /// its timeout) ever more rarely.
     fn back_off_ms(&self) -> u64 {
-        self.interval_ms.load(Ordering::Acquire).max(1000)
+        let base = self
+            .interval_ms
+            .load(Ordering::Acquire)
+            .clamp(SYNC_BACK_OFF_MIN_MS, SYNC_BACK_OFF_MAX_MS);
+        let doublings = self
+            .sync_failures
+            .load(Ordering::Acquire)
+            .saturating_sub(1)
+            .min(SYNC_BACK_OFF_DOUBLINGS);
+        base << doublings
     }
 
     /// The current epoch. Read it *before* fetching the connection the
@@ -903,18 +998,29 @@ impl TableWatermarks {
         self.poll_in_epoch(conn, self.current_epoch()).await
     }
 
-    /// Read the counters through `conn` and publish them unless a reset
-    /// happened since `epoch` was read.
+    /// Read the counters and publish them unless a reset happened since
+    /// `epoch` was read. The counters are read through the dedicated poll
+    /// connection when one is set (see [`Self::set_poll_connection`]); `conn`
+    /// is the fallback.
     pub async fn poll_in_epoch(&self, conn: &DatabaseConnection, epoch: u64) -> Result<(), DbErr> {
+        let dedicated = self.poll_conn.load_full();
+        let conn = dedicated.as_deref().unwrap_or(conn);
         let backend = conn.get_database_backend();
         let read_at = now_ms();
         let query = conn.query_all_raw(Statement::from_string(
             backend,
             format!("SELECT table_name, version FROM {VERSION_TABLE}"),
         ));
-        let rows = tokio::time::timeout(POLL_TIMEOUT, query)
-            .await
-            .map_err(|_| DbErr::Custom("reading the table counters timed out".to_string()))??;
+        let started = Instant::now();
+        let (rows, executed) = EXECUTED
+            .scope(Cell::new(Duration::ZERO), async {
+                let rows = tokio::time::timeout(POLL_TIMEOUT, query).await;
+                (rows, EXECUTED.with(Cell::get))
+            })
+            .await;
+        counters_read(matches!(rows, Ok(Ok(_))), started.elapsed(), executed);
+        let rows =
+            rows.map_err(|_| DbErr::Custom("reading the table counters timed out".to_string()))??;
         // The counter of a table is the sum of its rows.
         let mut versions: HashMap<String, i64> = HashMap::with_capacity(rows.len());
         for row in rows {
@@ -948,14 +1054,28 @@ impl TableWatermarks {
     }
 }
 
+tokio::task_local! {
+    /// Time the statements of the counter read spent executing.
+    static EXECUTED: Cell<Duration>;
+}
+
+/// Report the execution time of a finished statement (the driver's metric
+/// callback calls it). It counts only inside a counter read, so the read can
+/// tell the wait for a pooled connection from the statement itself:
+/// the database layer starts its statement timer after the checkout.
+pub fn note_statement(elapsed: Duration) {
+    let _ = EXECUTED.try_with(|executed| executed.set(executed.get() + elapsed));
+}
+
 /// Start the poller of the global registry.
 ///
 /// The interval is re-read from `[database] table_watermark_interval_ms` on
-/// every round, so the poller can be enabled, retuned or disabled with a
+/// every round, so the poller can be enabled, adjusted or disabled with a
 /// configuration reload.
 pub fn spawn(state: ServiceState) {
     tokio::spawn(async move {
         let watermarks = state.db.watermarks();
+        table_watermark_metrics::register(&watermarks);
         loop {
             let interval = Duration::from_millis(
                 state
@@ -1312,6 +1432,53 @@ mod tests {
         .await;
     }
 
+    /// A validation inside the scope of the request reuses it, so a second
+    /// scope-joining read does not sync again; outside a request it opens its
+    /// own.
+    #[test]
+    fn back_off_doubles_with_failures_in_a_row_and_resets() {
+        let wm = TableWatermarks::new();
+        wm.configure(Duration::from_secs(60));
+        assert_eq!(wm.back_off_ms(), SYNC_BACK_OFF_MAX_MS);
+        wm.sync_failures.store(1, Ordering::Release);
+        assert_eq!(wm.back_off_ms(), SYNC_BACK_OFF_MAX_MS);
+        wm.sync_failures.store(3, Ordering::Release);
+        assert_eq!(wm.back_off_ms(), SYNC_BACK_OFF_MAX_MS * 4);
+        wm.sync_failures.store(1000, Ordering::Release);
+        assert_eq!(
+            wm.back_off_ms(),
+            SYNC_BACK_OFF_MAX_MS << SYNC_BACK_OFF_DOUBLINGS
+        );
+    }
+
+    #[tokio::test]
+    async fn test_run_or_join_shares_the_request_scope() {
+        let conn = sqlite_with_role_table().await;
+        install(&conn, &["assignment"]).await.unwrap();
+        let wm = registry(1000);
+        wm.poll(&conn).await.unwrap();
+        tick().await;
+
+        ReadScope::run(async {
+            tick().await;
+            assert!(wm.sync(&conn).await);
+            let first = wm.snapshot_ms.load(Ordering::Acquire);
+            ReadScope::run_or_join(async {
+                tick().await;
+                assert!(wm.sync(&conn).await);
+            })
+            .await;
+            assert_eq!(first, wm.snapshot_ms.load(Ordering::Acquire));
+        })
+        .await;
+
+        // No request scope: the call opens its own.
+        ReadScope::run_or_join(async {
+            assert!(ReadScope::point().is_some());
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn test_read_scope_remembers_its_sync_within_one_millisecond() {
         let conn = sqlite_with_role_table().await;
@@ -1431,9 +1598,22 @@ mod tests {
         let wm = registry(60_000);
         assert!(!wm.sync(&conn).await);
         // The table appears, but the failed read is not repeated by every
-        // request: the poller retries once per interval.
+        // request: the next probe waits for the back-off.
         install(&conn, &[]).await.unwrap();
         assert!(!wm.sync(&conn).await);
         assert!(wm.stamp(&["assignment"]).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_sync_recovers_shortly_after_a_failed_read() {
+        let conn = Database::connect("sqlite::memory:").await.unwrap();
+        // The back-off follows the poll interval, down to its minimum.
+        let wm = registry(SYNC_BACK_OFF_MIN_MS);
+        assert!(!wm.sync(&conn).await);
+        install(&conn, &[]).await.unwrap();
+        // A failure does not keep the requests off the counters for the
+        // poll interval.
+        tokio::time::sleep(Duration::from_millis(SYNC_BACK_OFF_MIN_MS + 50)).await;
+        assert!(wm.sync(&conn).await);
     }
 }

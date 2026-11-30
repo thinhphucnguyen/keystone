@@ -14,9 +14,9 @@
 
 //! # Per-request database time
 //!
-//! Sea-ORM measures each statement from the pool checkout to the last row
-//! decoded, so the time includes waiting for a pooled connection and the
-//! network round trip, not only the execution inside the database server.
+//! Sea-ORM measures each statement after the pool checkout, up to the last
+//! row decoded, so the time includes the network round trip but not the wait
+//! for a pooled connection.
 //! The metric callback adds every statement to the counters of the request
 //! that issued it; the `http.server` span reports the totals as
 //! `db.time_us` and `db.queries`, so a trace shows what share of the request
@@ -63,6 +63,8 @@ pub async fn scope<F: Future>(fut: F) -> (F::Output, Arc<DbTiming>) {
 /// Attribute every statement on `conn` to the request that issued it.
 pub fn install(conn: &mut DatabaseConnection) {
     conn.set_metric_callback(|info| {
+        crate::server::db_metrics::record_query(info.elapsed, info.failed);
+        openstack_keystone_core::table_watermark::note_statement(info.elapsed);
         let _ = CURRENT.try_with(|timing| {
             timing.queries.fetch_add(1, Ordering::Relaxed);
             timing.micros.fetch_add(

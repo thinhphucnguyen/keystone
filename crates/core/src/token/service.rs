@@ -399,15 +399,18 @@ impl TokenService {
         let driver = detect_format(credential).as_str();
         let start = std::time::Instant::now();
         // Read-only: every linearizable cache read of the validation shares
-        // one counter sync.
-        let result = crate::table_watermark::ReadScope::run(self.validate_to_context_inner(
-            ctx,
-            credential,
-            allow_expired,
-            window_seconds,
-            user_detail,
-        ))
-        .await;
+        // one counter sync, and so does the rest of the request when the
+        // HTTP middleware opened the scope (the subject token and the
+        // operation read through the sync the authentication made).
+        let result =
+            crate::table_watermark::ReadScope::run_or_join(self.validate_to_context_inner(
+                ctx,
+                credential,
+                allow_expired,
+                window_seconds,
+                user_detail,
+            ))
+            .await;
         crate::token::TOKEN_METRICS.record_validation(
             driver,
             result.is_ok(),

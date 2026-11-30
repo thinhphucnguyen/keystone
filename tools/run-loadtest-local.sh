@@ -59,10 +59,17 @@ if [ -n "${LOADTEST_PG_CPUS:-}" ]; then
   done
 fi
 
+# LOADTEST_FILE_LOG=false drops the file log sink (`[DEFAULT] log_dir`), and
+# with it the per-request access log line, which is INFO and so always on.
+LOADTEST_FILE_LOG_LINE="log_dir = ${STATE_DIR}"
+if [ "${LOADTEST_FILE_LOG:-true}" = false ]; then LOADTEST_FILE_LOG_LINE=""; fi
+
 cat <<EOF > "$CONFIG_FILE"
+# Policies are evaluated in-process by regorus (cargo feature "regorus"), so
+# the loadtest does not depend on an "opa" binary.
 [api_policy]
-opa_base_url = unix://${STATE_DIR}/opa.sock
-opa_policies_path = policy
+engine = regorus
+regorus_policies_path = policy
 
 # The load generator sends every request from 127.0.0.1.
 [rate_limit_global_ip]
@@ -74,10 +81,16 @@ enabled = false
 [auth]
 methods = password,token,openid,application_credential,x509
 
+# A saturated hashing pool must not reject logins with 503: a rejected VU
+# retries the very login that overflowed the pool, which collapses the run.
+# Queueing instead shows up in p95, where it belongs.
+[identity]
+password_hashing_queue_full = wait
+
 [DEFAULT]
 debug = ${KEYSTONE_DEBUG:-true}
 use_stderr = false
-log_dir = ${STATE_DIR}
+${LOADTEST_FILE_LOG_LINE}
 
 # Dev/test only: derive the OAuth2 issuer from the Host header instead of
 # pinning [DEFAULT] public_endpoint (OAuth2 OP endpoints 503 without one).
@@ -98,6 +111,7 @@ trust_domains = example.org
 admin_svid = spiffe://example.org/keystone
 
 [audit]
+enabled = ${LOADTEST_AUDIT_ENABLED:-true}
 spool_dir = ${STATE_DIR}/audit
 node_id = loadtest-node
 EOF
@@ -110,19 +124,25 @@ echo "2Rlc-npWYOGqqG1zM-bmfBj2apLacLXhIbBsdyqQ0zg=" > "${STATE_DIR}/etc/fernet-k
 if [ -n "${LOADTEST_DEBUG_SYMBOLS:-}" ]; then
   export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=false
 fi
-cargo build --release --bins
+cargo build --release --bins --features openstack-keystone/regorus
 
 ./target/release/keystone-manage -c "$CONFIG_FILE" db sync
 ./target/release/keystone-manage -c "$CONFIG_FILE" db up
 
 # LOADTEST_KEYSTONE_CPUS pins the server (`taskset` list), KEYSTONE_VERBOSITY
 # replaces the default `-vv` (empty: warnings only, what a capacity run wants).
+# LOADTEST_JEMALLOC preloads a different allocator into the server. The
+# variables go through `env`: an assignment produced by an expansion is not
+# parsed as a command prefix, so `${VAR:+A=$VAR} cmd` would run `A=...` as a
+# command.
 KEYSTONE_TASKSET=()
 if [ -n "${LOADTEST_KEYSTONE_CPUS:-}" ]; then KEYSTONE_TASKSET=(taskset -c "$LOADTEST_KEYSTONE_CPUS"); fi
-KEYSTONE_DEV_KEK=4242424242424242424242424242424242424242424242424242424242424242 \
-KEYSTONE_ALLOW_ENV_KEK=1 \
-SPIFFE_ENDPOINT_SOCKET=$SPIFFE_ENDPOINT_SOCKET \
-"${KEYSTONE_TASKSET[@]}" ./target/release/keystone -c "$CONFIG_FILE" ${KEYSTONE_VERBOSITY--vv} > "${STATE_DIR}/rust.log" 2>&1 &
+KEYSTONE_ENV=(KEYSTONE_DEV_KEK=4242424242424242424242424242424242424242424242424242424242424242 KEYSTONE_ALLOW_ENV_KEK=1 SPIFFE_ENDPOINT_SOCKET="$SPIFFE_ENDPOINT_SOCKET")
+if [ -n "${LOADTEST_JEMALLOC:-}" ]; then
+  KEYSTONE_ENV+=(LD_PRELOAD="$LOADTEST_JEMALLOC")
+  if [ -n "${MALLOC_CONF:-}" ]; then KEYSTONE_ENV+=(MALLOC_CONF="$MALLOC_CONF"); fi
+fi
+env "${KEYSTONE_ENV[@]}" ${KEYSTONE_TASKSET[@]+"${KEYSTONE_TASKSET[@]}"} ./target/release/keystone -c "$CONFIG_FILE" ${KEYSTONE_VERBOSITY--vv} > "${STATE_DIR}/rust.log" 2>&1 &
 KEYSTONE_PID=$!
 echo "$KEYSTONE_PID" > "${STATE_DIR}/keystone.pid"
 

@@ -68,6 +68,7 @@ validator.workspace = true
 axum = { workspace = true, default-features = false, features = ["json", "original-uri", "tokio"] }
 cadf = { workspace = true, features = ["testing"] }
 config = { workspace = true }
+criterion = { workspace = true, features = ["async_tokio"] }
 mockall.workspace = true
 openstack-keystone-alloc-profile.workspace = true
 openstack-keystone-api-types = { workspace = true, features = ["builder", "conv"] }
@@ -81,6 +82,10 @@ temp-env.workspace = true
 tokio = { workspace = true, features = ["process"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
 url.workspace = true
+
+[[bench]]
+name = "projection_cache"
+harness = false
 
 [features]
 default = []
