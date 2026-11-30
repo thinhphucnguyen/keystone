@@ -4992,6 +4992,7 @@ dependencies = [
  "openstack-keystone-resource-driver-sql",
  "openstack-keystone-revoke-driver-raft",
  "openstack-keystone-revoke-driver-sql",
+ "openstack-keystone-role-driver-raft",
  "openstack-keystone-role-driver-sql",
  "openstack-keystone-scim-driver-raft",
  "openstack-keystone-service-grant-driver-raft",
@@ -5837,6 +5838,22 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "openstack-keystone-role-driver-raft"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "inventory",
+ "openstack-keystone-core",
+ "openstack-keystone-core-types",
+ "openstack-keystone-distributed-storage",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -37,6 +37,7 @@ members = [
   "crates/policy-regorus",
   "crates/policy-store-driver-sql",
   "crates/resource-driver-sql",
+  "crates/role-driver-raft",
   "crates/role-driver-sql",
   "crates/revoke-driver-raft",
   "crates/revoke-driver-sql",
@@ -181,6 +182,7 @@ openstack-keystone-policy-regorus = { version = "0.1", path = "crates/policy-reg
 openstack-keystone-resource-driver-sql = { version = "0.1", path = "crates/resource-driver-sql/" }
 openstack-keystone-revoke-driver-raft = { version = "0.1", path = "crates/revoke-driver-raft/" }
 openstack-keystone-revoke-driver-sql = { version = "0.1", path = "crates/revoke-driver-sql/" }
+openstack-keystone-role-driver-raft = { version = "0.1", path = "crates/role-driver-raft/" }
 openstack-keystone-role-driver-sql = { version = "0.1", path = "crates/role-driver-sql/" }
 openstack-keystone-scim-driver-raft = { version = "0.1", path = "crates/scim-driver-raft/" }
 openstack-keystone-service-grant-driver-raft = { version = "0.1", path = "crates/service-grant-driver-raft/" }
