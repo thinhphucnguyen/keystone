@@ -369,7 +369,9 @@ rule; reads and low-risk actions keep working during a partition. The flag is
 never derived from the token scope or from client input, and an unknown or
 unreachable stream is stale, not fresh. A foreign revocation event revokes only
 tokens whose issuer is its origin, and the origin is the configured
-subscription, never the event body.
+subscription (`[revoke.peer_authorities]`), never the event body. The issuer
+of a token is set only after its signature verified against the keys of that
+issuer; no format accepts a foreign issuer yet (ADR 0049 issuer registry).
 
 Today the sensitive set is `identity.trust.create`,
 `identity.credential.{create,update}` and `identity.user.{update,delete}`; a new

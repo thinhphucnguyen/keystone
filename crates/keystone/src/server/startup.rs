@@ -42,6 +42,7 @@ pub mod bootstrap;
 pub mod listeners;
 pub mod opa;
 pub mod raft;
+pub mod revoke_feed;
 pub mod router;
 pub mod shutdown;
 pub mod tracing_init;
@@ -179,6 +180,13 @@ pub async fn run() -> Result<(), Report> {
     debug!("Starting Raft gRPC listener and cluster join...");
     raft::start(&startup, &mut handles).await?;
     debug_elapsed(listen_phase_start, "raft_start");
+    if let Err(e) = revoke_feed::start(&startup, &mut handles) {
+        // Stop the Raft listener and the consumers already spawned.
+        startup.token.cancel();
+        shutdown::await_listeners(handles).await;
+        guards.shutdown().await;
+        return Err(e);
+    }
     debug!("Starting embedded OPA...");
     opa::spawn(&startup, &mut handles).await?;
     debug_elapsed(listen_phase_start, "opa_spawn");

@@ -1818,10 +1818,32 @@ arrive, `keystone_revocation_head_age_seconds{authority}` how long ago the
 stream was last heard from, and `keystone_revocation_stale_decisions_total`
 counts the requests that were marked.
 
-The issuer of a token is not part of the token payload yet, and no node starts
-a feed consumer for another authority yet. Until both exist, every token
-validates as local, nothing is marked stale, and a mirrored event revokes
-nothing: this fail-closed gate is not in effect.
+#### Consuming the revocations of other authorities
+
+Origin matching needs the issuer of a token. Fernet and JWS tokens are always
+local. The OAuth2 JWT format (ADR 0049) names its issuer in `iss`, but accepts
+only the domains of this authority until the issuer registry of ADR 0049 maps a
+foreign `iss` to an authority and its keys. The security context already carries
+that authority (`SecurityContext::token_issuer`), the revocation check passes it
+on, and a token marked with a foreign issuer is stale until its stream is heard
+from; the registry only has to set it.
+
+The consumers need no registry. Configure them with:
+
+```ini
+[revoke]
+driver = raft
+
+# Authority = Raft address of any voter of it. One priority consumer per entry
+# is started on every node.
+[revoke.peer_authorities]
+authority-b = authority-b.example.org:7443
+```
+
+The source must grant this node the `revocation` kind (`keystone-manage storage
+feed-grants`). Until a foreign token is accepted, the events are mirrored and
+the stream is tracked (`keystone_revocation_head_age_seconds`), but they revoke
+nothing.
 
 #### Keyspace revisions
 
