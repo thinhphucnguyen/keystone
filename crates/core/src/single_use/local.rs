@@ -34,8 +34,7 @@ impl From<ReplayError> for SingleUseError {
             ReplayError::CacheFull
             | ReplayError::ScopeQuotaExceeded
             | ReplayError::DomainQuotaExceeded => Self::Capacity,
-            // The caller built the scope wrongly, like a wrong lifetime.
-            ReplayError::MalformedScope => Self::InvalidLifetime,
+            ReplayError::MalformedScope => Self::MalformedScope,
         }
     }
 }
@@ -90,13 +89,18 @@ impl SingleUseStore for LocalSingleUseStore {
 #[cfg(test)]
 mod tests {
     use super::super::conformance::{MAX_LIFETIME_SECS, run_suite};
+    use super::super::replay::ReplayLimits;
     use super::*;
 
     #[tokio::test]
     async fn suite_passes_for_local_store() {
         run_suite(|max_total, max_per_scope| {
             LocalSingleUseStore::new(
-                ReplayCache::new(max_per_scope, max_total, None),
+                ReplayCache::new(ReplayLimits {
+                    max_per_scope,
+                    max_total,
+                    max_per_domain: None,
+                }),
                 MAX_LIFETIME_SECS,
             )
         })
@@ -129,7 +133,11 @@ mod tests {
 
         run_suite(|max_total, max_per_scope| {
             Wrapped(LocalSingleUseStore::new(
-                ReplayCache::new(max_per_scope, max_total, Some(max_total)),
+                ReplayCache::new(ReplayLimits {
+                    max_per_scope,
+                    max_total,
+                    max_per_domain: Some(max_total),
+                }),
                 MAX_LIFETIME_SECS,
             ))
         })
@@ -137,17 +145,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_scope_is_invalid_lifetime() {
-        let store = LocalSingleUseStore::new(ReplayCache::new(10, 10, Some(10)), 600);
+    async fn malformed_scope_is_reported_as_such() {
+        let store = LocalSingleUseStore::new(
+            ReplayCache::new(ReplayLimits {
+                max_per_scope: 10,
+                max_total: 10,
+                max_per_domain: Some(10),
+            }),
+            600,
+        );
         assert!(matches!(
             store.consume("no-length", "a", 160, 100).await,
-            Err(SingleUseError::InvalidLifetime)
+            Err(SingleUseError::MalformedScope)
         ));
     }
 
     #[tokio::test]
     async fn domain_quota_is_capacity() {
-        let store = LocalSingleUseStore::new(ReplayCache::new(10, 10, Some(1)), 600);
+        let store = LocalSingleUseStore::new(
+            ReplayCache::new(ReplayLimits {
+                max_per_scope: 10,
+                max_total: 10,
+                max_per_domain: Some(1),
+            }),
+            600,
+        );
         let scope = |issuer| super::super::assertion_scope("d", issuer);
         store.consume(&scope("a"), "x", 160, 100).await.unwrap();
         assert!(matches!(

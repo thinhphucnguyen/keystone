@@ -30,7 +30,7 @@ pub mod local;
 pub mod replay;
 
 pub use local::LocalSingleUseStore;
-pub use replay::{ReplayCache, ReplayError};
+pub use replay::{ReplayCache, ReplayError, ReplayLimits};
 
 /// Longest accepted `id`, in bytes. A caller may apply a lower cap first.
 pub const MAX_ID_LEN: usize = 256;
@@ -51,6 +51,16 @@ pub enum SingleUseError {
     #[error("invalid credential lifetime or identifier")]
     InvalidLifetime,
 
+    /// The scope does not have the form the store needs, e.g. it was not
+    /// built by [`assertion_scope`] while a per-domain bound is on; the
+    /// caller built it wrongly.
+    #[error("malformed single-use scope")]
+    MalformedScope,
+
+    /// The `id` is empty, so different credentials would share one entry.
+    #[error("empty credential identifier")]
+    EmptyId,
+
     /// The cluster store cannot be reached, did not answer, or rejected the
     /// write for a reason other than a conflict.
     #[error("single-use store unavailable: {0}")]
@@ -68,7 +78,8 @@ pub trait SingleUseStore: Send + Sync {
     /// [`SingleUseError::Replayed`] for a live entry,
     /// [`SingleUseError::Capacity`] when a bound is reached (a live entry is
     /// never evicted), [`SingleUseError::InvalidLifetime`] for failed
-    /// preconditions and [`SingleUseError::Unavailable`] for a backend failure.
+    /// preconditions, [`SingleUseError::MalformedScope`] for a scope the store
+    /// cannot use and [`SingleUseError::Unavailable`] for a backend failure.
     async fn consume(
         &self,
         scope: &str,

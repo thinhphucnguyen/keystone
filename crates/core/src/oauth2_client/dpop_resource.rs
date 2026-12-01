@@ -82,9 +82,16 @@ pub fn charge_key(limiter: &DefaultKeyedRateLimiter<String>, key: &str) -> Resul
 pub fn replay_retry_after(error: &DpopReplayError, proof_lifetime_secs: u64) -> Option<u64> {
     match error {
         DpopReplayError::Replayed => None,
-        DpopReplayError::CacheFull | DpopReplayError::KeyQuotaExceeded => {
+        DpopReplayError::CacheFull
+        | DpopReplayError::KeyQuotaExceeded
+        | DpopReplayError::DomainQuotaExceeded => {
             tracing::warn!(%error, "DPoP replay cache refused a proof");
             Some(proof_lifetime_secs.max(1))
+        }
+        // A bug, not a lack of room: waiting would not help.
+        DpopReplayError::MalformedScope => {
+            tracing::error!(%error, "DPoP replay cache refused a proof");
+            None
         }
     }
 }

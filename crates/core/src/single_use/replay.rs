@@ -106,29 +106,33 @@ impl Inner {
     }
 }
 
+/// Bounds of a [`ReplayCache`]. Named fields, so a caller cannot swap two
+/// bounds by accident.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayLimits {
+    /// Live entries of one scope.
+    pub max_per_scope: usize,
+    /// Live entries of the whole cache.
+    pub max_total: usize,
+    /// Live entries of all scopes of one domain, so one domain's tenants
+    /// cannot use up the total for every other domain. With it set, every
+    /// scope must be built by [`assertion_scope`](super::assertion_scope).
+    /// `None` for use cases whose scope is not tied to a domain (DPoP, TOTP).
+    pub max_per_domain: Option<usize>,
+}
+
 /// Bounded set of seen `(scope, id)` pairs.
 pub struct ReplayCache {
     inner: Mutex<Inner>,
-    max_per_scope: usize,
-    max_per_domain: Option<usize>,
-    max_total: usize,
+    limits: ReplayLimits,
 }
 
 impl ReplayCache {
-    /// Create a cache. `max_per_scope` and `max_total` bound the live
-    /// entries.
-    ///
-    /// `max_per_domain` also bounds the live entries of all scopes of one
-    /// domain, so one domain's tenants cannot use up the total for every
-    /// other domain. With it set, every scope must be built by
-    /// [`assertion_scope`](super::assertion_scope). Pass `None` for use cases
-    /// whose scope is not tied to a domain (DPoP, TOTP).
-    pub fn new(max_per_scope: usize, max_total: usize, max_per_domain: Option<usize>) -> Self {
+    /// Create a cache bounded by `limits`.
+    pub fn new(limits: ReplayLimits) -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
-            max_per_scope,
-            max_per_domain,
-            max_total,
+            limits,
         }
     }
 
@@ -150,7 +154,7 @@ impl ReplayCache {
         expires: i64,
         now: i64,
     ) -> Result<(), ReplayError> {
-        let domain = match self.max_per_domain {
+        let domain = match self.limits.max_per_domain {
             Some(_) => Some(assertion_scope_domain(scope).ok_or(ReplayError::MalformedScope)?),
             None => None,
         };
@@ -160,11 +164,11 @@ impl ReplayCache {
 
         // Free dead entries only when a bound is about to be hit; the common
         // path stays O(1).
-        if inner.total >= self.max_total
+        if inner.total >= self.limits.max_total
             || inner
                 .scopes
                 .get(scope)
-                .is_some_and(|ids| ids.len() >= self.max_per_scope)
+                .is_some_and(|ids| ids.len() >= self.limits.max_per_scope)
             || self.domain_full(&inner, domain)
         {
             inner.purge(now, track_domains);
@@ -179,14 +183,14 @@ impl ReplayCache {
                 Some(_) => overwrites = true,
                 None => {}
             }
-            if !overwrites && ids.len() >= self.max_per_scope {
+            if !overwrites && ids.len() >= self.limits.max_per_scope {
                 return Err(ReplayError::ScopeQuotaExceeded);
             }
         }
         if !overwrites && self.domain_full(&inner, domain) {
             return Err(ReplayError::DomainQuotaExceeded);
         }
-        if !overwrites && inner.total >= self.max_total {
+        if !overwrites && inner.total >= self.limits.max_total {
             return Err(ReplayError::CacheFull);
         }
 
@@ -206,7 +210,7 @@ impl ReplayCache {
     }
 
     fn domain_full(&self, inner: &Inner, domain: Option<&str>) -> bool {
-        match (self.max_per_domain, domain) {
+        match (self.limits.max_per_domain, domain) {
             (Some(max), Some(domain)) => inner.domains.get(domain).is_some_and(|n| *n >= max),
             _ => false,
         }
@@ -217,7 +221,7 @@ impl ReplayCache {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .purge(now, self.max_per_domain.is_some());
+            .purge(now, self.limits.max_per_domain.is_some());
     }
 
     /// Number of entries currently held (live or not yet purged).
@@ -251,7 +255,11 @@ mod tests {
 
     #[test]
     fn test_fresh_scope_flood_keeps_count() {
-        let cache = ReplayCache::new(10, 3, None);
+        let cache = ReplayCache::new(ReplayLimits {
+            max_per_scope: 10,
+            max_total: 3,
+            max_per_domain: None,
+        });
         insert(&cache, "victim", "x", NOW).unwrap();
         insert(&cache, "f1", "a", NOW).unwrap();
         insert(&cache, "f2", "a", NOW).unwrap();
@@ -261,7 +269,11 @@ mod tests {
 
     #[test]
     fn test_expired_entries_free_room() {
-        let cache = ReplayCache::new(10, 2, None);
+        let cache = ReplayCache::new(ReplayLimits {
+            max_per_scope: 10,
+            max_total: 2,
+            max_per_domain: None,
+        });
         insert(&cache, "s1", "a", NOW).unwrap();
         insert(&cache, "s2", "a", NOW).unwrap();
         let later = NOW + 100;
@@ -271,7 +283,11 @@ mod tests {
 
     #[test]
     fn test_reusing_expired_id_does_not_inflate_count() {
-        let cache = ReplayCache::new(10, 2, None);
+        let cache = ReplayCache::new(ReplayLimits {
+            max_per_scope: 10,
+            max_total: 2,
+            max_per_domain: None,
+        });
         // Each round reuses the id once the previous entry has expired,
         // without a purge in between.
         for round in 0..5 {
@@ -285,7 +301,11 @@ mod tests {
 
     #[test]
     fn test_overwrite_allowed_at_quota() {
-        let cache = ReplayCache::new(1, 1, None);
+        let cache = ReplayCache::new(ReplayLimits {
+            max_per_scope: 1,
+            max_total: 1,
+            max_per_domain: None,
+        });
         insert(&cache, "s1", "a", NOW).unwrap();
         assert!(insert(&cache, "s1", "a", NOW + 100).is_ok());
         assert_eq!(cache.len(), 1);
@@ -293,7 +313,11 @@ mod tests {
 
     #[test]
     fn test_purge_expired() {
-        let cache = ReplayCache::new(10, 100, None);
+        let cache = ReplayCache::new(ReplayLimits {
+            max_per_scope: 10,
+            max_total: 100,
+            max_per_domain: None,
+        });
         insert(&cache, "s1", "a", NOW).unwrap();
         insert(&cache, "s1", "b", NOW + 30).unwrap();
         // Nothing dead yet: the entries stay.
@@ -308,7 +332,11 @@ mod tests {
     /// The domain bound counts the entries of every issuer of the domain.
     #[test]
     fn test_domain_bound_spans_issuers() {
-        let cache = ReplayCache::new(10, 100, Some(2));
+        let cache = ReplayCache::new(ReplayLimits {
+            max_per_scope: 10,
+            max_total: 100,
+            max_per_domain: Some(2),
+        });
         let d1_a = assertion_scope("d1", "https://a");
         let d1_b = assertion_scope("d1", "https://b");
         insert(&cache, &d1_a, "x", NOW).unwrap();
@@ -325,7 +353,11 @@ mod tests {
 
     #[test]
     fn test_domain_bound_freed_by_expiry_and_purge() {
-        let cache = ReplayCache::new(10, 100, Some(1));
+        let cache = ReplayCache::new(ReplayLimits {
+            max_per_scope: 10,
+            max_total: 100,
+            max_per_domain: Some(1),
+        });
         let scope = assertion_scope("d1", "https://a");
         insert(&cache, &scope, "x", NOW).unwrap();
         // Dead entries are purged lazily when the bound is hit.
@@ -338,7 +370,11 @@ mod tests {
 
     #[test]
     fn test_domain_bound_overwrite_does_not_inflate_count() {
-        let cache = ReplayCache::new(10, 100, Some(1));
+        let cache = ReplayCache::new(ReplayLimits {
+            max_per_scope: 10,
+            max_total: 100,
+            max_per_domain: Some(1),
+        });
         let scope = assertion_scope("d1", "https://a");
         for round in 0..5 {
             insert(&cache, &scope, "x", NOW + round * 100).unwrap();
@@ -348,7 +384,11 @@ mod tests {
 
     #[test]
     fn test_malformed_scope_with_domain_bound() {
-        let cache = ReplayCache::new(10, 100, Some(10));
+        let cache = ReplayCache::new(ReplayLimits {
+            max_per_scope: 10,
+            max_total: 100,
+            max_per_domain: Some(10),
+        });
         for scope in ["no-length", "x:abc", "9:short"] {
             assert_eq!(
                 insert(&cache, scope, "a", NOW),
@@ -358,7 +398,11 @@ mod tests {
         }
         assert!(cache.is_empty());
         // Without the bound any scope is accepted.
-        let cache = ReplayCache::new(10, 100, None);
+        let cache = ReplayCache::new(ReplayLimits {
+            max_per_scope: 10,
+            max_total: 100,
+            max_per_domain: None,
+        });
         assert!(insert(&cache, "no-length", "a", NOW).is_ok());
     }
 }

@@ -26,7 +26,7 @@
 use thiserror::Error;
 
 use super::dpop::VerifiedDpopProof;
-use crate::single_use::{ReplayCache, ReplayError};
+use crate::single_use::{ReplayCache, ReplayError, ReplayLimits};
 
 /// Why a proof was refused by the cache.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -42,6 +42,15 @@ pub enum DpopReplayError {
     /// The `(jkt, jti)` pair was already seen inside its window.
     #[error("DPoP proof was already used")]
     Replayed,
+
+    /// A domain bound was reached. Not produced: this cache has none.
+    #[error("too many live DPoP proofs for this domain")]
+    DomainQuotaExceeded,
+
+    /// The scope names no domain. Not produced: this cache has no domain
+    /// bound.
+    #[error("malformed DPoP replay cache scope")]
+    MalformedScope,
 }
 
 impl From<ReplayError> for DpopReplayError {
@@ -50,8 +59,8 @@ impl From<ReplayError> for DpopReplayError {
             ReplayError::CacheFull => Self::CacheFull,
             ReplayError::ScopeQuotaExceeded => Self::KeyQuotaExceeded,
             ReplayError::Replayed => Self::Replayed,
-            // The DPoP cache has no domain bound, so neither is produced.
-            ReplayError::DomainQuotaExceeded | ReplayError::MalformedScope => Self::CacheFull,
+            ReplayError::DomainQuotaExceeded => Self::DomainQuotaExceeded,
+            ReplayError::MalformedScope => Self::MalformedScope,
         }
     }
 }
@@ -73,7 +82,11 @@ impl DpopReplayCache {
     /// `max_total` bound the live entries.
     pub fn new(window_secs: u64, max_per_key: usize, max_total: usize) -> Self {
         Self {
-            cache: ReplayCache::new(max_per_key, max_total, None),
+            cache: ReplayCache::new(ReplayLimits {
+                max_per_scope: max_per_key,
+                max_total,
+                max_per_domain: None,
+            }),
             window_secs: i64::try_from(window_secs).unwrap_or(i64::MAX / 4),
         }
     }

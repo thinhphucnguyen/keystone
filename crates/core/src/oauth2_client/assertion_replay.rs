@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use super::verify::{EXTERNAL_MAX_AGE, PROFILE_CLOCK_SKEW};
 use crate::single_use::{
-    LocalSingleUseStore, ReplayCache, SingleUseError, SingleUseStore, assertion_scope,
+    LocalSingleUseStore, ReplayCache, ReplayLimits, SingleUseError, SingleUseStore, assertion_scope,
 };
 
 /// Seconds the clock skew adds on each side of an assertion's validity.
@@ -55,6 +55,22 @@ const SKEW_SECS: i64 = PROFILE_CLOCK_SKEW.as_secs() as i64;
 /// `exp - iat` up to 300 seconds, so `exp <= now + skew + 300`
 /// and the entry dies at `exp + skew + 1`.
 pub const ASSERTION_MAX_LIFETIME_SECS: i64 = EXTERNAL_MAX_AGE.as_secs() as i64 + 2 * SKEW_SECS + 1;
+
+/// Bounds of the local store, from `[oauth2]
+/// assertion_replay_cache_max_entries_per_issuer`,
+/// `assertion_replay_cache_max_entries_per_domain` and
+/// `assertion_replay_cache_max_entries`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AssertionReplayLimits {
+    /// Live entries of one `(domain, issuer)`, so a single IdP cannot fill
+    /// the store.
+    pub max_per_issuer: usize,
+    /// Live entries of one domain, so one domain cannot use up the total for
+    /// the others.
+    pub max_per_domain: usize,
+    /// Live entries of the whole store.
+    pub max_total: usize,
+}
 
 /// Replay check for the `jti` of external assertions.
 #[derive(Clone)]
@@ -68,18 +84,14 @@ impl AssertionReplayCache {
         Self { store }
     }
 
-    /// Build the in-process store of ADR 0044 §2.
-    ///
-    /// The bounds come from `[oauth2]
-    /// assertion_replay_cache_max_entries_per_issuer`,
-    /// `assertion_replay_cache_max_entries_per_domain` and
-    /// `assertion_replay_cache_max_entries`. `max_per_issuer` bounds one
-    /// `(domain, issuer)` so a single IdP cannot fill the store,
-    /// `max_per_domain` keeps one domain from using up the total for the
-    /// others, and `max_total` bounds all entries.
-    pub fn local(max_per_issuer: usize, max_per_domain: usize, max_total: usize) -> Self {
+    /// Build the in-process store of ADR 0044 §2, bounded by `limits`.
+    pub fn local(limits: AssertionReplayLimits) -> Self {
         Self::new(Arc::new(LocalSingleUseStore::new(
-            ReplayCache::new(max_per_issuer, max_total, Some(max_per_domain)),
+            ReplayCache::new(ReplayLimits {
+                max_per_scope: limits.max_per_issuer,
+                max_total: limits.max_total,
+                max_per_domain: Some(limits.max_per_domain),
+            }),
             ASSERTION_MAX_LIFETIME_SECS,
         )))
     }
@@ -91,7 +103,9 @@ impl AssertionReplayCache {
     /// unix time.
     ///
     /// # Errors
-    /// [`SingleUseError::Replayed`] for a seen `(domain, issuer, jti)`,
+    /// [`SingleUseError::EmptyId`] for an empty `jti`, checked before the
+    /// store is touched; [`SingleUseError::Replayed`] for a seen
+    /// `(domain, issuer, jti)`,
     /// [`SingleUseError::Capacity`] when a bound is reached (live entries are
     /// never evicted), [`SingleUseError::InvalidLifetime`] for an `exp` the
     /// profile could not have accepted or a `jti` over [`MAX_ID_LEN`](crate::single_use::MAX_ID_LEN) bytes,
@@ -104,6 +118,11 @@ impl AssertionReplayCache {
         exp: i64,
         now: i64,
     ) -> Result<(), SingleUseError> {
+        // Every assertion with an empty `jti` from one issuer would share
+        // one entry, so the second of them would look like a replay.
+        if jti.is_empty() {
+            return Err(SingleUseError::EmptyId);
+        }
         let expires = exp.saturating_add(SKEW_SECS).saturating_add(1);
         self.store
             .consume(&assertion_scope(domain_id, issuer), jti, expires, now)
@@ -129,7 +148,11 @@ mod tests {
     const SKEW: i64 = 60;
 
     fn cache() -> AssertionReplayCache {
-        AssertionReplayCache::local(10, 100, 100)
+        AssertionReplayCache::local(AssertionReplayLimits {
+            max_per_issuer: 10,
+            max_per_domain: 100,
+            max_total: 100,
+        })
     }
 
     fn is_replayed(result: Result<(), SingleUseError>) -> bool {
@@ -156,6 +179,26 @@ mod tests {
         assert!(
             cache
                 .check_and_insert("d1", ISSUER, "b", exp, NOW)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// Two assertions with `jti: ""` from one issuer would share an entry.
+    #[tokio::test]
+    async fn test_empty_jti_is_refused() {
+        let cache = cache();
+        let exp = NOW + 300;
+        for _ in 0..2 {
+            assert!(matches!(
+                cache.check_and_insert("d1", ISSUER, "", exp, NOW).await,
+                Err(SingleUseError::EmptyId)
+            ));
+        }
+        // Nothing was recorded: a real jti is still accepted.
+        assert!(
+            cache
+                .check_and_insert("d1", ISSUER, "a", exp, NOW)
                 .await
                 .is_ok()
         );
@@ -226,7 +269,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_one_issuer_cannot_fill_the_cache() {
-        let cache = AssertionReplayCache::local(2, 100, 100);
+        let cache = AssertionReplayCache::local(AssertionReplayLimits {
+            max_per_issuer: 2,
+            max_per_domain: 100,
+            max_total: 100,
+        });
         let exp = NOW + 300;
         cache
             .check_and_insert("d1", ISSUER, "a", exp, NOW)
@@ -249,7 +296,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_one_domain_cannot_fill_the_cache() {
-        let cache = AssertionReplayCache::local(10, 2, 100);
+        let cache = AssertionReplayCache::local(AssertionReplayLimits {
+            max_per_issuer: 10,
+            max_per_domain: 2,
+            max_total: 100,
+        });
         let exp = NOW + 300;
         cache
             .check_and_insert("d1", ISSUER, "a", exp, NOW)
@@ -295,7 +346,11 @@ mod tests {
     #[tokio::test]
     async fn test_cleanup() {
         let store = Arc::new(LocalSingleUseStore::new(
-            ReplayCache::new(10, 100, Some(100)),
+            ReplayCache::new(ReplayLimits {
+                max_per_scope: 10,
+                max_total: 100,
+                max_per_domain: Some(100),
+            }),
             ASSERTION_MAX_LIFETIME_SECS,
         ));
         let cache = AssertionReplayCache::new(store.clone());
